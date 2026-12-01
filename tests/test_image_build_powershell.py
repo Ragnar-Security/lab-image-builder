@@ -886,6 +886,7 @@ PROGRAMDATA_SDDL = ("O:SYG:SYD:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;
                     "(A;CI;DCLCRPCR;;;BU)")   # read on Server 2016 and 2022 (pve2, 2026-11-21)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="RawSecurityDescriptor only parses SDDL on Windows")
 @pytest.mark.parametrize("sddl,args,want", [
     ("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", "", []),
     ("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)", "", []),                  # Users read/execute
@@ -968,6 +969,12 @@ def _register(tmp_path: Path, extra: str = "", task_sddl: str = "O:BAD:(A;;FA;;;
     return result, out, me, root
 
 
+requires_ntfs_acl = pytest.mark.skipif(
+    os.name != "nt", reason="requires Windows SDDL and real NTFS ACLs (Get-Acl, Set-Acl, and icacls)"
+)
+
+
+@requires_ntfs_acl
 def test_first_boot_script_and_directory_are_administrators_only(tmp_path):
     result, out, me, root = _register(tmp_path)
     assert result.returncode == 0, out
@@ -989,6 +996,7 @@ def test_first_boot_script_and_directory_are_administrators_only(tmp_path):
     ], out
 
 
+@requires_ntfs_acl
 def test_first_boot_directory_drops_a_broad_parent_acl(tmp_path):
     # A base whose C:\ProgramData lets Authenticated Users modify everything
     # below it: the directory is protected, so nothing of that is inherited.
@@ -998,6 +1006,7 @@ def test_first_boot_directory_drops_a_broad_parent_acl(tmp_path):
     assert all("S-1-5-11" not in l and ";AU)" not in l for l in out.splitlines() if l.startswith("sddl: ")), out
 
 
+@requires_ntfs_acl
 @pytest.mark.parametrize("target", ["image-build-first-boot\\first-boot-host-keys.ps1", "image-build-first-boot"])
 def test_first_boot_check_fails_on_an_authenticated_users_modify_ace(tmp_path, target):
     # The seal's own check, run again after an Authenticated Users Modify ACE
@@ -1015,6 +1024,7 @@ def test_first_boot_check_fails_on_an_authenticated_users_modify_ace(tmp_path, t
     assert "check: not administrators only:" in out and "S-1-5-11 has 0x00010116" in out, out
 
 
+@requires_ntfs_acl
 @pytest.mark.parametrize("task_sddl,why", [
     ("O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1f019f;;;AU)", "task image-build-ssh-host-keys: S-1-5-11 has"),
     ("O:BUD:(A;;FA;;;SY)(A;;FA;;;BA)", "task image-build-ssh-host-keys: owner S-1-5-32-545"),

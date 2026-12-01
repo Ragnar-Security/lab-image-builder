@@ -976,7 +976,12 @@ requires_ntfs_acl = pytest.mark.skipif(
 
 @requires_ntfs_acl
 def test_first_boot_script_and_directory_are_administrators_only(tmp_path):
-    result, out, me, root = _register(tmp_path)
+    # Windows can render the current user's SID as an alias such as LA.
+    result, out, _, root = _register(tmp_path, extra=r'''
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$owner = [Security.AccessControl.RawSecurityDescriptor]::new("O:$sid")
+"owner token: $($owner.GetSddlForm('Owner'))"
+''')
     assert result.returncode == 0, out
     assert "registered" in out, out
     script = root / "image-build-first-boot" / "first-boot-host-keys.ps1"
@@ -989,10 +994,12 @@ def test_first_boot_script_and_directory_are_administrators_only(tmp_path):
     ], out
     # Read back: owner Administrators (here this user), protected (P), only
     # SYSTEM and Administrators; the directory's ACEs inherited by what it holds.
+    owner, = [l.removeprefix("owner token: ") for l in out.splitlines() if l.startswith("owner token: ")]
+    sid = owner.removeprefix("O:")
     sddl = [l[len("sddl: "):] for l in out.splitlines() if l.startswith("sddl: ")]
     assert [(x.split("G:")[0], x.split("D:")[1]) for x in sddl] == [
-        (f"O:{me}", f"PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{me})"),
-        (f"O:{me}", f"PAI(A;;FA;;;SY)(A;;FA;;;{me})"),
+        (owner, f"PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})"),
+        (owner, f"PAI(A;;FA;;;SY)(A;;FA;;;{sid})"),
     ], out
 
 

@@ -95,7 +95,7 @@ function Resolve-Member([string]$name, [string]$root) {
         $parts.Add($part)
     }
     if ($parts.Count -eq 0) { return $null }
-    return [System.IO.Path]::Combine($root, ($parts -join '\'))
+    return [System.IO.Path]::Combine($root, ($parts -join [System.IO.Path]::DirectorySeparatorChar))
 }
 
 # CRC-32 (IEEE, as gzip uses it), compiled once: a PowerShell loop per byte
@@ -159,7 +159,7 @@ function Assert-GzipIntact([string]$path) {
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
 Assert-GzipIntact $archivePath
 
-$root = [System.IO.Path]::GetFullPath($Destination).TrimEnd('\')
+$root = [System.IO.Path]::GetFullPath($Destination)
 [void][System.IO.Directory]::CreateDirectory($root)
 $epoch = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
 $files = 0; $dirs = 0; [long]$bytes = 0

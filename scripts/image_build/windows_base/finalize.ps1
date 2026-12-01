@@ -40,7 +40,7 @@ function Get-StrayAppxPackage {
 # -AllUsers: a stray package there fails the step by name instead.
 function Remove-StrayAppxPackage {
     param([object[]]$Stray)
-    $Stray = @($Stray)
+    if ($null -eq $Stray) { $Stray = @() }
     if ($Stray.Count -and -not (Get-Command Remove-AppxPackage).Parameters.ContainsKey('AllUsers')) {
         throw "Remove-AppxPackage has no -AllUsers here; remove by hand: $($Stray.PackageFullName -join ', ')"
     }

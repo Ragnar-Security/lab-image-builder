@@ -345,6 +345,8 @@ def _finalize(tmp_path: Path, body: str):
 # capture saw (Server 2016's have no NonRemovable), and Remove-AppxPackage with
 # exactly the captured parameters; a call is recorded, nothing is removed.
 APPX_REPLAY = r'''
+# Replay the guest's Windows directory rather than looking at the test host.
+$env:windir = 'C:\Windows'
 $cap = Get-Content -Raw -Encoding UTF8 -LiteralPath '__FIXTURE__' | ConvertFrom-Json
 $fields = 'Name', 'PackageFullName', 'SignatureKind', 'InstallLocation', 'IsFramework', 'NonRemovable', 'PackageUserInformation'
 $packages = @(foreach ($p in $cap.Packages) {
@@ -434,7 +436,13 @@ $script:removed | ForEach-Object { "removed: $_" }
 # real ServiceController threw. Set-Service is recorded, Start-Sleep is
 # skipped.
 SSHD_REPLAY = r'''
-Add-Type -AssemblyName System.ServiceProcess
+# The Windows service-process exception cannot be constructed on Linux or macOS.
+# Replay its message with a portable timeout exception there.
+$timeoutType = 'System.TimeoutException'
+if ($IsWindows -or $PSVersionTable.PSEdition -eq 'Desktop') {
+    Add-Type -AssemblyName System.ServiceProcess
+    $timeoutType = 'System.ServiceProcess.TimeoutException'
+}
 $cap = Get-Content -Raw -Encoding UTF8 -LiteralPath '__FIXTURE__' | ConvertFrom-Json
 function Expand($runs) { @(foreach ($r in @($runs)) { for ($i = 0; $i -lt [int]$r[1]; $i++) { "$($r[0])".Split(' ')[0] } }) }
 $script:queue = New-Object 'System.Collections.Generic.Queue[string]'
@@ -448,7 +456,7 @@ function Get-Service { param([string]$Name)
         while ($true) {
             if ("$(Next-Status)" -eq "$want") { return }
             if ($script:queue.Count -le 1 -and "$($script:queue.Peek())" -ne "$want") {
-                throw (New-Object System.ServiceProcess.TimeoutException $cap.Clone.WaitForStatusTimeout.Message) }
+                throw (New-Object $timeoutType $cap.Clone.WaitForStatusTimeout.Message) }
         } }
     $o
 }
@@ -535,4 +543,5 @@ catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException };
     assert f"failed: {clone['StopRightAfterStart'][-1]['Result']}" in out, out
     assert "final: StartPending Disabled" in out and "log: set Disabled; stop while StartPending" in out, out
     timeout = clone["WaitForStatusTimeout"]
-    assert f"wait: {timeout['Type']}: {timeout['Message']}" in out, out
+    timeout_type = timeout["Type"] if os.name == "nt" else "System.TimeoutException"
+    assert f"wait: {timeout_type}: {timeout['Message']}" in out, out

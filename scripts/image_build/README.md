@@ -310,7 +310,49 @@ The RHEL family needs no drop-in: `sshd.service` wants `sshd-keygen.target`,
 whose `sshd-keygen@` units make every missing host key before sshd starts.
 
 On Windows, `seal_windows.ps1` disables the `sshd` service unless `-KeepSsh`
-is passed (which the core does for `KEEP_SSH=yes`).
+is passed (which the core does for `KEEP_SSH=yes`). In both modes it deletes
+sshd's host keys (`C:\ProgramData\ssh\ssh_host_*`) and fails the seal if one
+survives; sshd writes any missing host key when it starts (the Windows base
+proves it in `prepare.ps1`). Without `-KeepSsh` that is all a clone needs:
+sshd is disabled, and writes its own keys if it is ever enabled.
+
+With `-KeepSsh`, deleting them is not enough. sshd keeps running until the
+save shuts the build VM down, and Win32-OpenSSH 10.0 (the Server 2016 base)
+registers sshd with "restart on failure": sshd exits uncleanly at the
+shutdown, the service manager restarts it, and it writes new keys into the
+image (measured on pve2: two clones of such an image shared them). So the
+seal also leaves sshd `Manual` and installs a first-boot step that runs as
+SYSTEM:
+
+- **What SYSTEM runs, only administrators can change.** The script is
+  `C:\ProgramData\image-build-first-boot\first-boot-host-keys.ps1`. The
+  directory and the script are owned by Administrators with a protected DACL
+  (SYSTEM and Administrators full control, nothing inherited, no one else).
+  The startup task `image-build-ssh-host-keys` runs it as SYSTEM, highest
+  privileges, and its security descriptor is set to SYSTEM and Administrators
+  only. The seal reads all of it back and fails if any other principal holds a
+  write right: on the directory, the script, the task (through the Task
+  Scheduler API) and the task's file under `System32\Tasks`, plus the right to
+  delete a child of the directory's parent. The check reads each security
+  descriptor with generic rights mapped and does not subtract deny ACEs, so
+  it is stricter than Windows' effective access: it can refuse a grant that a
+  deny cancels, never pass one that holds.
+- **Keys first, sshd second.** On a clone's first boot the script records the
+  fingerprints of whatever keys the image holds, deletes them, runs
+  `ssh-keygen -A` with sshd stopped, and checks that an RSA, ECDSA and Ed25519
+  pair exist and differ from the image's. Only then does it set sshd
+  `Automatic` and start it. Any failure up to that point leaves sshd `Manual`
+  and stopped, goes to `first-boot.log` beside the script, and the task runs
+  again at the next boot, up to 5 attempts at the keys. Once keys have been
+  made they are never deleted again: a later run only starts sshd and cleans
+  up.
+- **Cleanup never stops sshd.** Once sshd runs on the clone's own keys, the
+  script unregisters the task, then deletes itself, then logs; each step is
+  best effort. If the task cannot be unregistered, the script stays and the
+  next boot runs it again (it only cleans up). A script whose task is gone but
+  which cannot be deleted is inert in its administrators-only directory. A
+  line that cannot be written to `first-boot.log` goes to the Application
+  event log (source `image-build-first-boot`).
 
 ## Windows recipes
 
@@ -332,8 +374,9 @@ is passed (which the core does for `KEEP_SSH=yes`).
   payload fails the build at the upload.
   Both files are deleted after the extract, so a payload may not hold either
   name at its root.
-- `seal_windows.ps1` deletes `C:\image-build` and
-  `C:\ProgramData\ssh\administrators_authorized_keys`, then sets the local
+- `seal_windows.ps1` deletes `C:\image-build`,
+  `C:\ProgramData\ssh\administrators_authorized_keys` and sshd's host keys
+  (see "Host SSH" above), then sets the local
   `Administrator` password to a random 32-character value generated in the
   guest. The value is held in a `SecureString` and is never printed or stored.
 - It also deletes the cached DHCP lease values under

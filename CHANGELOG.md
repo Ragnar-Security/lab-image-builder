@@ -106,6 +106,24 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Every clone of a Windows image gets its own SSH host keys. Before, a
+  Windows image kept its build VM's keys: every clone of a `KEEP_SSH=yes`
+  image presented the same host key, and every clone of any Windows image
+  carried the same private host keys on disk. `seal_windows.ps1` now deletes
+  `C:\ProgramData\ssh\ssh_host_*` in both modes and fails if one survives.
+  With `-KeepSsh` it also leaves sshd `Manual` and registers a SYSTEM
+  startup task: on Server 2016 the service manager restarts sshd during the
+  save's shutdown, which writes new keys into the image after the seal. On a
+  clone's first boot the task makes the clone's own keys with `ssh-keygen -A`,
+  checks they exist and differ from the image's, and only then sets sshd
+  `Automatic` and starts it; on failure sshd stays `Manual` and stopped and
+  the task retries at the next boot (5 attempts). Once sshd runs on the new
+  keys, the cleanup (unregister the task, delete the script, log) is best
+  effort and never stops sshd. The task's script and
+  directory, the task and its file are administrators-only, and the seal
+  reads that back and fails otherwise. `seal_linux.sh` already deleted the
+  keys in both modes.
+
 - A build stopped by SIGTERM no longer leaves its build VM running when the
   signal also killed the reader of the builder's stderr (a `tee` into a log)
   and the in-flight setup `ssh`. The trap's first log line hit the dead pipe,

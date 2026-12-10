@@ -146,8 +146,8 @@ recipe sets those.
 | Backend | Key | Meaning |
 |---|---|---|
 | Proxmox | `PVE_HOST` | Address of the build node. Reached as root over SSH, key auth. Also the jump host to the build VM. |
-| Proxmox | `PVE_NODE` | Node that runs the build VM (default `pve`). Lowercase letters, digits and `-` only, as `templates.yaml` takes it; checked before the build. |
-| Proxmox | `PVE_REPLICA_NODE` | Node that receives the template copy (default `pve2`). Same rule as `PVE_NODE`. |
+| Proxmox | `PVE_NODE` | Node that runs the build VM: your cluster's node name. Lowercase letters, digits and `-` only, as `templates.yaml` takes it; checked before the build. Set it explicitly: `build_image.sh` has built-in fallbacks (`pve`, `pve2`) that match no real cluster. |
+| Proxmox | `PVE_REPLICA_NODE` | Node that receives the template copy: your cluster's second node name. Same rule as `PVE_NODE`; set it explicitly. |
 | Proxmox | `PVE_REPLICA_HOST` | Address of the replica node. |
 | Proxmox | `PVE_STORAGE` | Storage for the build VM's disk on `PVE_NODE`. |
 | Proxmox | `PVE_REPLICA_STORAGE` | Storage for the replica template. |
@@ -158,7 +158,7 @@ recipe sets those.
 | AWS | `AWS_BUILD_SG_ID` | Security group that admits SSH from the build host only. |
 | GCP | `GCP_BUILD_PROJECT` | Project ID. |
 | GCP | `GCP_BUILD_ZONE` | Zone, for example `us-east1-b`. |
-| GCP | `GCP_BUILD_SUBNET` | Subnet of the build network, separate from the lab network. |
+| GCP | `GCP_BUILD_SUBNET` | Subnet of the build network, separate from the lab network. The builder creates no firewall rule: the network must allow `tcp/22` from the build host to the build instance's external IP (and egress for what the recipe installs). |
 | Azure | `AZ_SUBSCRIPTION_ID` | Subscription ID (a GUID). Every call names it; the CLI's default subscription never decides. |
 | Azure | `AZ_BUILD_LOCATION` | Location, for example `eastus`. The build subnet and the gallery must be in it. |
 | Azure | `AZ_BUILD_SUBNET_ID` | Resource ID of the build subnet, `/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<subnet>`, in `AZ_SUBSCRIPTION_ID`. Its NSG admits `tcp/22` from the build host only. |
@@ -448,22 +448,29 @@ for reads. That is what makes `--dry-run` safe.
 A backend may read these variables the core sets: `RUN_ID`,
 `BUILD_EXPIRES_UTC` (`yyyymmddhhmm`, UTC), `IMAGE_NAME`,
 `IMAGE_BUILD_COMMIT`, `IMAGE_BUILD_RECIPE` (the recipe's path within its
-repo), `DRY_RUN` (`0` or `1`) and every recipe and config key. Every build
-resource it creates carries the two tags below (the Azure backend adds two
-more, see "Azure") and never `lab-playground-site`.
+repo), `DRY_RUN` (`0` or `1`) and every recipe and config key. The ownership
+unit it creates carries the two tags below ("Tags and labels" says which resource
+that is per backend; Azure adds two more) and never `lab-playground-site`.
 
 ## Tags and labels
 
-Every build resource carries two tags (labels on GCP):
+The ownership unit of a build carries two tags (labels on GCP):
 
 | Key | Value |
 |---|---|
 | `image-build` | The run ID, `ib-<yyyymmddhhmm>-<16 hex>` (64 random bits; builds started before 2026-11-14 used 4 hex, which the Proxmox, AWS and GCP reaps still accept) |
 | `image-build-expires` | UTC `yyyymmddhhmm`, `IMAGE_BUILD_TTL_MINUTES` after the build started (default 4 hours) |
 
-On Proxmox both go in the VM description, as two space-separated words. On
-Azure they go on the build's own resource group (and on the VM in it). What
-the saved image carries depends on the backend:
+Where they go, per backend; everything else a build creates is removed with that unit and is not tagged separately:
+
+| Backend | Tagged ownership unit |
+|---|---|
+| Proxmox | The build VM's description, as two space-separated words. |
+| AWS | The instance and its root volume. |
+| GCP | The instance (labels); its boot disk is deleted with it and carries none. |
+| Azure | The build's own resource group (which holds the VM, NIC, public IP and disk). The group carries four tags, see "Azure"; the VM in it carries `image-build` and `image-build-expires`. |
+
+What the saved image carries depends on the backend:
 
 | Backend | The saved image carries |
 |---|---|
@@ -1096,13 +1103,22 @@ version takes about 8 to 10 minutes of a 12-minute Linux build.
 `image-build` tag. IDs are group names. `templates.yaml` gets
 `azure: {image, vm_size, disk_gb}`.
 
-**One-time setup** (by an operator, once per subscription). The builder
-creates and deletes only the per-build resource groups and, in the gallery
-you name, image definitions and versions. It never creates the gallery, its
-resource group, the network or the role assignments below, and it checks
-none of them up front: a missing gallery, or no access to it, fails only at the
-save step, after setup, verify and seal have run (the build VM is still
-destroyed).
+**One-time setup** (by an operator, once per subscription). What the builder
+does and does not touch:
+
+- It creates the per-build resource group, and in it the VM, NIC, public IP
+  and OS disk. A destroy or a reap deletes that group and everything in it,
+  nothing else.
+- In the gallery you name it creates an image definition (when missing) and
+  one image version per build. It never deletes either; see "Deleting an old
+  image".
+- It reads a gallery image-version `BASE_AZURE` before the build starts, so a
+  wrong base or no access to it fails early.
+- It never creates the gallery, its resource group, the network or the role
+  assignments below, and it does not check the gallery or the access to write
+  to it before the save step. A missing gallery, or no access to write to it,
+  fails after setup, verify and seal have run (the build VM is still
+  destroyed).
 
 1. A resource group for the gallery, and an Azure Compute Gallery in it, both
    in `AZ_BUILD_LOCATION`: `az group create`, then `az sig create
@@ -1116,8 +1132,12 @@ destroyed).
    and to manage what is in them (Contributor on the subscription is the
    simple form; a custom role with `Microsoft.Resources/subscriptions/
    resourceGroups/write|read|delete` plus compute and network write on
-   `ib-*` groups is tighter, and an Azure Policy can require the
-   `image-build` tag on every group that role creates); and **`Microsoft.
+   `ib-*` groups is tighter). Do **not** add an Azure Policy that requires the
+   `image-build` tag when a group is created: the builder's first request
+   creates the group with only the creation token `image-build-creating`, and
+   adds `image-build` and the other tags after Azure confirms the group is new
+   (see "There is no create-only primitive"), so such a policy fails every
+   build at creation; and **`Microsoft.
    Network/virtualNetworks/subnets/join/action`** on the build subnet
    (Network Contributor on the subnet, or a custom role with that action).
 4. `az login` (or a service principal) on the build host, and the
@@ -1126,7 +1146,7 @@ destroyed).
    `AZ_BUILD_LOCATION`. The builder does not read quota; when the
    subscription's regional or VM-family vCPU quota there cannot hold the size,
    Azure refuses the create and the build fails at start. Check it with `az
-   vm list-usage --location <AZ_BUILD_LOCATION>` and request an increase
+   vm list-usage --subscription <AZ_SUBSCRIPTION_ID> --location <AZ_BUILD_LOCATION>` and request an increase
    first.
 
 **What the live run proved** (2026-11-15): `latest` resolves and the base's

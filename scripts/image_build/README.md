@@ -85,6 +85,17 @@ for `--reap`.
 push anything, touch the portal's database, or copy an image between clouds.
 It never overwrites an existing image.
 
+**Output for the portal.** The printed lines are fragments of a machine
+entry in the portal's `templates.yaml`. Proxmox prints
+`template_locations: {<node>: <vmid>, <replica node>: <vmid+500>}`; AWS
+`aws: {image_id, instance_type, disk_gb}`; GCP
+`gcp: {image, machine_type, disk_gb}` (`backend_templates_yaml` in each
+`backends/<name>.sh`). Azure prints `azure: {image, vm_size, disk_gb}`, but
+the portal has no Azure backend: it knows `proxmox`, `aws` and `gcp`
+(`KNOWN_BACKENDS` in its `app/backends/base.py`) and refuses a group that
+names any other backend as an unknown backend. An Azure image built here is
+for use outside the portal.
+
 ### Output and exit codes
 
 Stdout carries only the `templates.yaml` lines (for `--reap`, the IDs it
@@ -114,7 +125,9 @@ is then recorded as `<sha7>-dirty`. Do not use it for a real build.
 Each saved image adds one tab-separated line to
 `coursework/deploy/image-build/BUILD-LOG.tsv` in the recipe's repo:
 `date, backend, image_id, image_name, base_id, recipe, commit, verify`.
-A dry run only prints the line.
+A dry run only prints the line. The path is fixed in `build_image.sh`
+(`BUILD_LOG_REL`, relative to the recipe repo's root); the builder creates
+the directory and writes the header on the first saved image.
 
 ## Config keys
 
@@ -320,7 +333,7 @@ With `-KeepSsh`, deleting them is not enough. sshd keeps running until the
 save shuts the build VM down, and Win32-OpenSSH 10.0 (the Server 2016 base)
 registers sshd with "restart on failure": sshd exits uncleanly at the
 shutdown, the service manager restarts it, and it writes new keys into the
-image (measured on pve2: two clones of such an image shared them). So the
+image (measured on a two-node Proxmox cluster: two clones of such an image shared them). So the
 seal also leaves sshd `Manual` and installs a first-boot step that runs as
 SYSTEM:
 
@@ -359,8 +372,10 @@ SYSTEM:
 - Windows images differ in size per platform, so set the disk per backend:
   `DISK_GB=40` for Proxmox (`base-ws2022`), `GCP_DISK_GB=50`
   (`windows-cloud/windows-2022`), `AZURE_DISK_GB=127` (the Windows Server
-  marketplace images); on AWS the root disk must be at least 30
-  (`AWS_DISK_GB` if `DISK_GB` is smaller).
+  marketplace images). On AWS the builder passes `AWS_DISK_GB` (or `DISK_GB`)
+  to `run-instances` unchecked, and EC2 refuses a root volume smaller than the
+  AMI's snapshot, so set `AWS_DISK_GB` when `DISK_GB` is smaller than the
+  Windows AMI's root volume.
 - The payload reaches `C:\image-build` as `payload.tgz`, with
   `expand_payload.ps1` beside it. It is extracted with `tar.exe` where
   Windows has it (Server 2019 and later); where it does not (Server 2016 and
@@ -384,8 +399,8 @@ SYSTEM:
   (`DhcpIPAddress`, `Lease*`, `T1`, `T2` and the rest). On Proxmox, whose
   save shuts the VM down without another boot, the image's clones then start
   with `DHCPDISCOVER` and each takes its own address. Without this, a clone
-  (new MAC, same adapter) asks to renew the build VM's address; pve's dnsmasq
-  is not authoritative and ignores that, Windows keeps the unexpired lease,
+  (new MAC, same adapter) asks to renew the build VM's address; the DHCP
+  server there (dnsmasq, not authoritative) ignores that, Windows keeps the unexpired lease,
   and every clone on one VLAN shares one address. The AWS save reboots the
   instance after the seal, which caches a lease again, so AWS images carry
   one; EC2's DHCP gives each instance its own address regardless. The
@@ -430,6 +445,13 @@ guarded inside the backend. Backends reach a platform only through two
 helpers: `mutate` for anything that creates, changes or deletes, and `query`
 for reads. That is what makes `--dry-run` safe.
 
+A backend may read these variables the core sets: `RUN_ID`,
+`BUILD_EXPIRES_UTC` (`yyyymmddhhmm`, UTC), `IMAGE_NAME`,
+`IMAGE_BUILD_COMMIT`, `IMAGE_BUILD_RECIPE` (the recipe's path within its
+repo), `DRY_RUN` (`0` or `1`) and every recipe and config key. Every build
+resource it creates carries the two tags below (the Azure backend adds two
+more, see "Azure") and never `lab-playground-site`.
+
 ## Tags and labels
 
 Every build resource carries two tags (labels on GCP):
@@ -452,20 +474,20 @@ the saved image carries depends on the backend:
 
 The image has no expiry tag, because the product does not expire.
 
-**Build resources never carry `lab-playground-site`.** The multi-backend
-portal's AWS and GCP backends (branch `feature/multi-backend-vms`, PR #80, not
-yet merged; see "Safety model and ownership" in its `docs/CLOUD_BACKENDS.md`)
-tag the instances and other taggable resources they create with
-`lab-playground-site=<LAB_SITE_ID>`, and filter inventory, reuse and deletes
-by it. Its GCP networks carry no labels; they are identified by their
-`lp-<site-id>-...` names instead. A build resource never carries the tag, so
-the portal never lists or deletes a build instance. The builder, for its part,
-selects only `image-build`-tagged build VMs when it cleans up or reaps; it
-never deletes a saved image. On Proxmox the existing sweeper
-(`app/orphan_reaper.py`) reaps untracked guests whose description has an
-`Expires:` line past its grace period; a build description holds
-`image-build=` and `image-build-expires=` words and no `Expires:` line, so the
-sweeper keeps it.
+**Build resources never carry `lab-playground-site`.** The portal's AWS and
+GCP backends (`app/backends/aws.py` and `gcp.py` in Ragnar-Lab-Playground; see
+"Safety model and ownership" in its
+`docs/CLOUD_BACKENDS.md`) tag the instances and other taggable resources
+they create with `lab-playground-site=<LAB_SITE_ID>`, and filter inventory,
+reuse and deletes by it. Its GCP networks carry no labels; they are
+identified by their `lp-<site-id>-...` names instead. A build resource never
+carries the tag, so the portal never lists or deletes a build instance. The
+builder, for its part, selects only `image-build`-tagged build VMs when it
+cleans up or reaps; it never deletes a saved image. On Proxmox the portal's
+sweeper (`app/orphan_reaper.py`) reaps untracked guests whose description has
+an `Expires:` line past its grace period; a build description holds
+`image-build=` and `image-build-expires=` words and no `Expires:` line, so
+the sweeper keeps it.
 
 ### What a destroy or a reap will delete
 
@@ -641,8 +663,8 @@ refuses a VMID in use, a name already taken (one base per day), and a
 existing guest.
 
 **Build network.** The VM's `net0` is on `PVE_BUILD_BRIDGE` tagged
-`PVE_BUILD_VLAN`, the builder's provisioning network (VLAN 20 in the
-reference deployment, never a student lab VLAN). It needs DHCP and internet
+`PVE_BUILD_VLAN`, the builder's provisioning network (a dedicated VLAN,
+never a student lab VLAN). It needs DHCP and internet
 access there: the first boot upgrades the image and installs packages.
 
 **What it does.** It writes a first-boot user-data snippet (no key, no
@@ -853,7 +875,7 @@ command timeout does not apply:
    event logs cleared.
 5. `ipconfig /release`, then `sysprep /generalize /oobe /shutdown /mode:vm`.
    Without the release every clone boots with the template's cached DHCP
-   lease: pve's dnsmasq is not authoritative, so it ignores a request for an
+   lease: the DHCP server (dnsmasq, not authoritative) ignores a request for an
    address leased to another MAC, and Windows keeps an unexpired lease when
    the gateway answers, so all clones on one VLAN shared one address. A
    sysprep that ends without shutting the VM down fails the run with
@@ -1074,7 +1096,13 @@ version takes about 8 to 10 minutes of a 12-minute Linux build.
 `image-build` tag. IDs are group names. `templates.yaml` gets
 `azure: {image, vm_size, disk_gb}`.
 
-**One-time setup** (by an operator, once per subscription):
+**One-time setup** (by an operator, once per subscription). The builder
+creates and deletes only the per-build resource groups and, in the gallery
+you name, image definitions and versions. It never creates the gallery, its
+resource group, the network or the role assignments below, and it checks
+none of them up front: a missing gallery, or no access to it, fails only at the
+save step, after setup, verify and seal have run (the build VM is still
+destroyed).
 
 1. A resource group for the gallery, and an Azure Compute Gallery in it, both
    in `AZ_BUILD_LOCATION`: `az group create`, then `az sig create
@@ -1094,6 +1122,12 @@ version takes about 8 to 10 minutes of a 12-minute Linux build.
    (Network Contributor on the subnet, or a custom role with that action).
 4. `az login` (or a service principal) on the build host, and the
    subscription ID in `config.env`.
+5. **vCPU quota.** Each build creates one VM of `AZURE_VM_SIZE` in
+   `AZ_BUILD_LOCATION`. The builder does not read quota; when the
+   subscription's regional or VM-family vCPU quota there cannot hold the size,
+   Azure refuses the create and the build fails at start. Check it with `az
+   vm list-usage --location <AZ_BUILD_LOCATION>` and request an increase
+   first.
 
 **What the live run proved** (2026-11-15): `latest` resolves and the base's
 Hyper-V generation reads correctly; `az` accepts `--security-type Standard`,
@@ -1114,7 +1148,7 @@ Merge` works; `az group list --tag image-build` filters on the key alone.
 - a Windows image built and booted end to end on Azure (the live Windows
   builds reached verify; none was kept), including what a clone's
   Administrator password and hostname are;
-- the fixes found live, as this branch carries them, re-checked live;
+- the fixes found by the live run (see above), re-checked live;
 - marketplace images that need plan terms accepted: not handled;
 - Trusted Launch: VMs are created `Standard` and definitions with
   `SecurityType=Standard`; a subscription that forbids Standard VMs would

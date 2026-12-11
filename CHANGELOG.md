@@ -97,15 +97,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whole gzip stream against its trailer (CRC-32 and length) before writing
   anything, and refuses links, paths outside the payload directory and
   damaged tar headers.
-- Optional recipe key `LAB_VALUES=yes` (default `no`, which changes nothing)
-  installs a per-deployment values receiver before setup:
-  `/usr/local/sbin/lab-values` on Linux, `lab-values.ps1` in
-  `C:\ProgramData\LabPlayground` on Windows. A lab portal runs it through the
-  QEMU guest agent with a JSON document on stdin. It prints nothing, writes
-  the document where only root (or SYSTEM and Administrators) can read it,
-  runs an optional hook, and exits 0 only once all of that is done. Both
-  seals remove any values file and fail if one survives; with
-  `LAB_VALUES=yes` they also check the installation. See "Per-deployment
+- Optional recipe key `LAB_VALUES=yes` (default `no`) installs a
+  per-deployment values receiver before setup: `/usr/local/sbin/lab-values`
+  on Linux, `lab-values.ps1` in `C:\ProgramData\LabPlayground` on Windows. A
+  lab portal runs it through the QEMU guest agent with a JSON document on
+  stdin. It prints nothing, writes the document where only root (or SYSTEM
+  and Administrators) can read it, runs an optional hook, and exits 0 only
+  once the document is still in place after all of that. With
+  `LAB_VALUES=yes` the seal checks the installation before it runs the
+  receiver's own check. Every seal, with or without the key, removes a
+  leftover values file and fails if one survives. See "Per-deployment
   values" in `README.md`.
 
 ### Changed

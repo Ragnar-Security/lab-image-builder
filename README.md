@@ -49,44 +49,64 @@ The backend is `proxmox`, `aws`, `gcp` or `azure`.
 
 ## Per-deployment values
 
-A recipe that sets `LAB_VALUES=yes` (the default is `no`, which changes
-nothing) gets a small receiver installed right after its payload upload and
-before its setup runs. A lab portal then hands each deployment of the image
-its own values (flags, passwords, tokens) after the VM starts, through the
-QEMU guest agent's `exec` with the values as its input. The image needs the
-guest agent running with `guest-exec` allowed, as the Proxmox bases have it.
+A recipe that sets `LAB_VALUES=yes` (the default is `no`) gets a small
+receiver installed right after its payload upload and before its setup runs.
+The receiver travels as the input of the one SSH command that installs it,
+never through a file at a known path. A lab portal then hands each
+deployment of the image its own values (flags, passwords, tokens) after the
+VM starts, through the QEMU guest agent's `exec` with the values as its
+input. The image needs the guest agent running with `guest-exec` allowed,
+as the Proxmox bases have it.
 
 | | Linux | Windows |
 |---|---|---|
-| Receiver | `/usr/local/sbin/lab-values`, root, 0755 | `C:\ProgramData\LabPlayground\lab-values.ps1` |
-| Directory | `/etc/lab-playground/`, root, 0700 | `C:\ProgramData\LabPlayground\`, owner Administrators, SYSTEM and Administrators full control, nothing inherited |
+| Receiver | `/usr/local/sbin/lab-values`, root, 0755 | `C:\ProgramData\LabPlayground\lab-values.ps1`, protected DACL: SYSTEM and Administrators full control |
+| Directory | `/etc/lab-playground/`, root, 0700 | `C:\ProgramData\LabPlayground\`, owner Administrators, protected DACL: SYSTEM and Administrators full control, inherited by what it holds |
 | Values file | `deployment.json`, root, 0600 | `deployment.json`, SYSTEM and Administrators only, UTF-8 without BOM |
 | Hook (optional) | `on-values`: executable, root's, not group- or world-writable | `on-values.ps1`: no ACE for anyone but SYSTEM and Administrators |
 | Command | `/usr/local/sbin/lab-values receive`, as root | `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\LabPlayground\lab-values.ps1 -Receive`, as SYSTEM |
 
-The input is one JSON document on stdin: 1-4096 bytes of ASCII with no
-control characters but tab, LF, CR and DEL (anything else as a `\u` escape),
-whose top level is an object with `"schema": 1`, a string `deployment_id`
-and an object `values`; other members are kept. The file holds exactly
-those bytes. The receiver prints nothing on any path, and
-exits 0 only after it has read its input to the end, checked it, moved the
-file into place and run the hook, if there is one, to success. The hook gets
-the file's path as its only argument; its output is discarded, and on
-Windows it runs with `$ErrorActionPreference = 'Stop'`. A setup installs it
-next to the receiver.
+The input is one JSON document on stdin, accepted in this profile only:
+
+- 1-4096 bytes of ASCII with no control characters but tab, LF, CR and DEL
+  (anything else as a `\u` escape);
+- strict JSON (RFC 8259), one top-level object, nested at most 64 levels
+  deep (the top-level object counts as one);
+- each top-level key written without escapes and only once;
+- `"schema": 1` (the number), a string `deployment_id` and an object
+  `values`; other members are kept.
+
+The file holds exactly those bytes. The receiver prints nothing on any path,
+and exits 0 only after it has read its input to the end, checked it, put the
+file in place in one step (a failed replace leaves the previous file), run
+the hook, if there is one, to success, and found the file still in place
+with the same bytes and protection. The hook gets the file's path as its
+only argument, and its output is discarded. A setup installs it next to the
+receiver. On Windows the hook runs with `$ErrorActionPreference = 'Stop'`:
+any error it lets through fails the delivery, even one written with
+`-ErrorAction Continue`, while one it catches or silences with
+`-ErrorAction SilentlyContinue` does not. Windows PowerShell 5.1 turns a
+native command's stderr into such an error, so send that output to `$null`
+or a file.
 
 | Exit | Meaning |
 |---|---|
 | 0 | Delivered. |
-| 64 | Empty or oversize input, not such a document, or a usage error. |
-| 65 | The hook failed. The file is in place. |
-| 66 | An unsafe path: a directory on the way, the receiver, the file or the hook is a link, has another owner, or can be changed by anyone else (Linux, where the values directory must also be exactly 0700) or carries an ACE for anyone else (Windows). Nothing was read or written. |
-| 73 | The file could not be written or moved into place. |
+| 64 | Empty or oversize input, outside the profile above, or a usage error. |
+| 65 | The hook failed, or moved, changed or replaced the file. |
+| 66 | An unsafe path: a directory on the way, the receiver, the file or the hook is a link, has another owner, or can be changed by anyone else (Linux, where the values directory must also be exactly 0700); or carries an ACE for anyone else, a deny ACE, no full control for SYSTEM, or (directory and receiver) an unprotected DACL (Windows). Nothing was read or written. |
+| 73 | The file could not be written or put into place. |
 
-`lab-values check` (`-Check` on Windows) runs the path checks alone. The
-seal removes any `deployment.json` and fails if one survives; with
-`LAB_VALUES=yes` it also fails unless the receiver passes `check`, so a bad
-installation stops the build instead of every deployment of the image.
+`lab-values check` (`-Check` on Windows) runs the path checks alone.
+
+The seal of every Linux and Windows build, with or without `LAB_VALUES`,
+removes a leftover `deployment.json` and its temporary files and fails if
+one survives; this is the one change for builds that do not set the key. It
+removes nothing through a symlink, junction or (Linux) a directory others
+can change, and never removes a directory. With `LAB_VALUES=yes` the seal
+also checks the whole installation itself, from the root down, and only
+then runs the receiver's `check`, so a bad installation stops the build
+instead of every deployment of the image.
 
 ## `scripts/sync_template.sh`
 

@@ -47,6 +47,47 @@ scripts/image_build/build_image.sh --reap aws
 
 The backend is `proxmox`, `aws`, `gcp` or `azure`.
 
+## Per-deployment values
+
+A recipe that sets `LAB_VALUES=yes` (the default is `no`, which changes
+nothing) gets a small receiver installed right after its payload upload and
+before its setup runs. A lab portal then hands each deployment of the image
+its own values (flags, passwords, tokens) after the VM starts, through the
+QEMU guest agent's `exec` with the values as its input. The image needs the
+guest agent running with `guest-exec` allowed, as the Proxmox bases have it.
+
+| | Linux | Windows |
+|---|---|---|
+| Receiver | `/usr/local/sbin/lab-values`, root, 0755 | `C:\ProgramData\LabPlayground\lab-values.ps1` |
+| Directory | `/etc/lab-playground/`, root, 0700 | `C:\ProgramData\LabPlayground\`, owner Administrators, SYSTEM and Administrators full control, nothing inherited |
+| Values file | `deployment.json`, root, 0600 | `deployment.json`, SYSTEM and Administrators only, UTF-8 without BOM |
+| Hook (optional) | `on-values`: executable, root's, not group- or world-writable | `on-values.ps1`: no ACE for anyone but SYSTEM and Administrators |
+| Command | `/usr/local/sbin/lab-values receive`, as root | `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\LabPlayground\lab-values.ps1 -Receive`, as SYSTEM |
+
+The input is one JSON document on stdin: 1-4096 bytes of ASCII with no
+control characters but tab, LF, CR and DEL (anything else as a `\u` escape),
+whose top level is an object with `"schema": 1`, a string `deployment_id`
+and an object `values`; other members are kept. The file holds exactly
+those bytes. The receiver prints nothing on any path, and
+exits 0 only after it has read its input to the end, checked it, moved the
+file into place and run the hook, if there is one, to success. The hook gets
+the file's path as its only argument; its output is discarded, and on
+Windows it runs with `$ErrorActionPreference = 'Stop'`. A setup installs it
+next to the receiver.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Delivered. |
+| 64 | Empty or oversize input, not such a document, or a usage error. |
+| 65 | The hook failed. The file is in place. |
+| 66 | An unsafe path: a directory on the way, the receiver, the file or the hook is a link, has another owner, or can be changed by anyone else (Linux, where the values directory must also be exactly 0700) or carries an ACE for anyone else (Windows). Nothing was read or written. |
+| 73 | The file could not be written or moved into place. |
+
+`lab-values check` (`-Check` on Windows) runs the path checks alone. The
+seal removes any `deployment.json` and fails if one survives; with
+`LAB_VALUES=yes` it also fails unless the receiver passes `check`, so a bad
+installation stops the build instead of every deployment of the image.
+
 ## `scripts/sync_template.sh`
 
 The Proxmox backend calls `scripts/sync_template.sh` to copy each built

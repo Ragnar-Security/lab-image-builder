@@ -205,6 +205,7 @@ Values arrive exactly as written, spaces, quotes and globs included.
 | `KEEP_SSH` | no | `yes` or `no` (default `no`). See "Host SSH". |
 | `GCP_IMAGE_FAMILY` | no | Family the new GCP image joins (default `IMAGE_PREFIX`). |
 | `PAYLOAD_EXCLUDE` | no | Space-separated `tar --exclude` globs applied to the payload. |
+| `LAB_VALUES` | no | `yes` or `no` (default `no`). `yes` installs the per-deployment values receiver before setup and has the seal check it; see "Per-deployment values" in the top-level `README.md`. |
 
 All of the keys marked "yes" must be set for every backend, even one you are
 not building on; the unused keys are just not read. The recipe must set the

@@ -5,11 +5,15 @@
 # anywhere, forgets the build VM's DHCP lease, and disables sshd, or with
 # -KeepSsh leaves it to a first-boot step that gives each clone its own host
 # keys. Exits 1 if the payload directory, a host key or a cached lease is
-# left, so the build stops before the image is saved.
+# left, so the build stops before the image is saved. Always removes a
+# per-deployment values file and fails if one survives; with -LabValues it
+# also fails unless the values receiver (guest/lab-values.ps1) passes its own
+# -Check.
 # -FunctionsOnly defines the functions below and returns before anything is
 # changed (the tests dot-source it that way).
 param(
     [switch]$KeepSsh,
+    [switch]$LabValues,
     [switch]$FunctionsOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -256,6 +260,40 @@ function Register-SshHostKeyFirstBoot {
     Set-Service sshd -StartupType Manual
 }
 
+# Per-deployment values (guest/lab-values.ps1): a values file belongs to one
+# deployment and never ships in an image, nor does a temporary one. Throws
+# if one survives.
+function Remove-LabValuesFile {
+    param([string]$Directory)
+    if (-not (Test-Path -LiteralPath $Directory)) { return }
+    $find = {
+        @(Get-ChildItem -LiteralPath $Directory -Force |
+            Where-Object { $_.Name -ceq 'deployment.json' -or $_.Name.StartsWith('.deployment.json.') })
+    }
+    foreach ($item in (& $find)) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+    }
+    $left = @(& $find)
+    if ($left.Count) {
+        throw "still present after removal: $(($left | ForEach-Object { $_.FullName }) -join ', ')"
+    }
+}
+
+# With -LabValues: the installed receiver's own -Check must pass, so a bad
+# installation stops this build instead of every deployment of the image.
+# -Arguments go to the receiver as well (the tests pass their -AdminSid).
+function Assert-LabValuesInstall {
+    param([string]$Directory, [string[]]$Arguments = @())
+    $receiver = Join-Path $Directory 'lab-values.ps1'
+    if (-not (Test-Path -LiteralPath $receiver -PathType Leaf)) { throw "lab-values: $receiver is missing" }
+    $powershell = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $receiver -Check -Directory $Directory @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw ("lab-values.ps1 -Check refused the installation in $Directory (exit $LASTEXITCODE): the directory, " +
+            'lab-values.ps1 and on-values.ps1 must be owned by SYSTEM or Administrators, with no ACE for anyone else')
+    }
+}
+
 if ($FunctionsOnly) { return }
 
 # Fail closed: an absent path is fine, a present path that cannot be deleted
@@ -315,6 +353,11 @@ if ($KeepSsh) {
     Register-SshHostKeyFirstBoot -SshDirectory 'C:\ProgramData\ssh' -Directory 'C:\ProgramData\image-build-first-boot' -TaskName 'image-build-ssh-host-keys' -Keygen $keygen
 } else {
     Set-Service sshd -StartupType Disabled
+}
+
+Remove-LabValuesFile -Directory 'C:\ProgramData\LabPlayground'
+if ($LabValues) {
+    Assert-LabValuesInstall -Directory 'C:\ProgramData\LabPlayground'
 }
 
 foreach ($p in $sealPaths) {

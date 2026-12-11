@@ -1144,7 +1144,8 @@ def test_recipe_bad_values_refused(tmp_path):
                                       ("SETUP_PASSES", "0"), ("DISK_GB", "big"),
                                       ("SETUP", "missing.sh"), ("PAYLOAD_DIR", "nowhere"),
                                       ("PAYLOAD_DIR", "/etc"), ("SETUP", "../setup.sh"),
-                                      ("SETUP", "it's.sh"), ("VERIFY", "/tmp/verify.sh"))):
+                                      ("SETUP", "it's.sh"), ("VERIFY", "/tmp/verify.sh"),
+                                      ("LAB_VALUES", "maybe"), ("LAB_VALUES", "YES"))):
         env, recipe = _build_env(tmp_path / str(i), **{key: value})
         result = _build(env, "--dry-run", recipe, "fake")
         assert result.returncode == 2, (key, result.stderr)
@@ -1653,3 +1654,109 @@ def test_upload_retry_stops_at_build_expiry(tmp_path):
         assert tries[-1] < sleeps[-1], calls
         events = _events("\n".join(calls), setup, verify, seal)
         assert "setup" not in events and events[-1] == "destroy", events
+
+
+# --- LAB_VALUES: the per-deployment values receiver ---------------------------
+# With LAB_VALUES=yes the core installs guest/lab-values (Linux) or
+# guest/lab-values.ps1 (Windows) after the payload upload and before setup, so
+# a setup can add the hook next to it, and the seal checks the installation.
+# Unset or "no", a build runs exactly the commands it ran before the key existed.
+
+LAB_VALUES_STEPS = {
+    "linux": (("scp", f"{IMAGE_BUILD / 'guest' / 'lab-values'} builder@192.0.2.10:/tmp/image-build-lab-values"),
+              ("ssh", " builder@192.0.2.10 sudo bash /tmp/image-build-lab-values install"),
+              ("ssh", " builder@192.0.2.10 rm -f /tmp/image-build-lab-values")),
+    "windows": (("scp", f"{IMAGE_BUILD / 'guest' / 'lab-values.ps1'} Administrator@192.0.2.10:C:/image-build-lab-values.ps1"),
+                ("ssh", " powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build-lab-values.ps1 -Install"),
+                ("ssh", "Remove-Item -Force C:\\image-build-lab-values.ps1")),
+}
+LAB_VALUES_SEAL = {"linux": " sudo bash /tmp/image-build/seal_linux.sh no lab-values",
+                   "windows": " powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build\\seal_windows.ps1 -LabValues"}
+
+
+def _line_index(lines: list, tool: str, text: str) -> int:
+    found = [i for i, line in enumerate(lines) if line.startswith(tool + " ") and text in line]
+    assert len(found) == 1, (tool, text, lines)
+    return found[0]
+
+
+def test_lab_values_yes_installs_before_setup(tmp_path):
+    for os_family in ("linux", "windows"):
+        setup, verify, seal = SCRIPTS[os_family]
+        sub = tmp_path / os_family
+        env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+        result = _build(env, recipe, "fake")
+        assert result.returncode == 0, result.stderr
+        lines = _calls(sub).splitlines()
+        upload_done = _line_index(lines, *UPLOAD_STEPS[os_family][-1])
+        steps = [_line_index(lines, tool, text) for tool, text in LAB_VALUES_STEPS[os_family]]
+        first_setup = min(i for i, line in enumerate(lines) if line.startswith("ssh ") and setup in line)
+        assert upload_done < steps[0] < steps[1] < steps[2] < first_setup, lines
+        # The receiver copied is the one in this repo.
+        name = "lab-values" if os_family == "linux" else "lab-values.ps1"
+        assert (sub / "sink" / name).read_bytes() == (IMAGE_BUILD / "guest" / name).read_bytes()
+        seal_line = lines[_line_index(lines, "ssh", seal)]
+        assert seal_line.endswith(LAB_VALUES_SEAL[os_family]), seal_line
+        assert _events("\n".join(lines), setup, verify, seal) == [
+            "check_config", "resolve_base", "start", "upload", "setup", "verify", "seal", "save", "destroy"]
+
+
+def test_lab_values_defaults_to_no(tmp_path):
+    for os_family in ("linux", "windows"):
+        runs = {}
+        for value in (None, "no"):
+            sub = tmp_path / f"{os_family}-{value}"
+            env, recipe = _build_env(sub, os_family, **({} if value is None else {"LAB_VALUES": value}))
+            result = _build(env, recipe, "fake")
+            assert result.returncode == 0, result.stderr
+            scp_targets = [line.rsplit(" ", 1)[1] for line in _remote_commands(_calls(sub), "scp")]
+            runs[value] = (_remote_lines(sub), scp_targets, result.stderr)
+        assert runs[None][:2] == runs["no"][:2]
+        remote, scp_targets, stderr = runs[None]
+        assert not [c for c in remote + scp_targets if "lab-values" in c.lower() or "LabValues" in c], remote
+        assert "LAB_VALUES" not in stderr
+        seal = [c for c in remote if SCRIPTS[os_family][2] in c]
+        assert seal == [{"linux": "sudo bash /tmp/image-build/seal_linux.sh no",
+                         "windows": "powershell -NoProfile -ExecutionPolicy Bypass -File "
+                                    "C:\\image-build\\seal_windows.ps1"}[os_family]], seal
+
+
+def test_lab_values_dry_run_shows_the_install(tmp_path):
+    for os_family in ("linux", "windows"):
+        sub = tmp_path / os_family
+        env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+        result = _build(env, "--dry-run", recipe, "fake")
+        assert result.returncode == 0, result.stderr
+        assert _remote_commands(_calls(sub), "ssh") == [] and _remote_commands(_calls(sub), "scp") == []
+        assert "LAB_VALUES=yes" in result.stderr
+        printed = [line for line in result.stderr.splitlines() if line.startswith("DRY-RUN: ")]
+        for tool, text in LAB_VALUES_STEPS[os_family]:
+            assert [line for line in printed if line.startswith(f"DRY-RUN: {tool} ") and text in line], (text, printed)
+        assert [line for line in printed if line.endswith(LAB_VALUES_SEAL[os_family])], printed
+
+
+def test_lab_values_install_steps_retried_only_on_255(tmp_path):
+    markers = {"linux": (("scp", ":/tmp/image-build-lab-values"), ("ssh", "image-build-lab-values install"),
+                         ("ssh", "rm -f /tmp/image-build-lab-values")),
+               "windows": (("scp", ":C:/image-build-lab-values.ps1"), ("ssh", "lab-values.ps1 -Install"),
+                           ("ssh", "Remove-Item -Force C:\\image-build-lab-values.ps1"))}
+    for os_family, steps in markers.items():
+        setup, verify, seal = SCRIPTS[os_family]
+        for i, (tool, marker) in enumerate(steps):
+            sub = tmp_path / f"{os_family}-{i}-retried"
+            env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+            _fail(env, tool, marker, 255, times=2)
+            result = _build(env, recipe, "fake")
+            assert result.returncode == 0, (marker, result.stderr)
+            assert len(_matching(_calls(sub), tool, marker)) == 3, marker
+
+            sub = tmp_path / f"{os_family}-{i}-failed"
+            env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+            _fail(env, tool, marker, 66, times=1)
+            result = _build(env, recipe, "fake")
+            assert result.returncode == 1, (marker, result.stderr)
+            calls = _calls(sub)
+            assert len(_matching(calls, tool, marker)) == 1, marker
+            assert "(exit 66)" in result.stderr, result.stderr
+            events = _events(calls, setup, verify, seal)
+            assert "setup" not in events and "save" not in events and events[-1] == "destroy", events

@@ -1,0 +1,363 @@
+#!/bin/bash
+# Deliver this machine's per-deployment values into the guest.
+#
+# Usage:
+#   lab-values receive   read one JSON document on stdin and install it
+#   lab-values check     exit 0 if the paths below are safe, 66 if not
+#   lab-values install   (as root, at image build) install this script as
+#                        /usr/local/sbin/lab-values and create its directory
+#
+# A lab portal runs `lab-values receive` as root through the QEMU guest agent,
+# with the document as the exec's input. The document holds secrets (flags,
+# passwords), so receive prints nothing on any path, never puts the document
+# in a command's arguments or environment, and writes it only inside a
+# directory that only root can enter.
+#
+# receive exits 0 only after it has read stdin to its end, found 1-4096 bytes
+# of JSON in ASCII (no control characters but tab, LF, CR and DEL) whose top
+# level is an object with "schema": 1, a string "deployment_id" and an object
+# "values", moved it into place as
+# /etc/lab-playground/deployment.json (0600, root), and run the optional hook
+# /etc/lab-playground/on-values <that file> to a zero exit. Exit codes:
+#   64  a usage error, empty or oversize input, or input that is not such a
+#       document
+#   65  the hook failed: a non-zero exit, a signal, or it could not be run
+#   66  an unsafe path (see check_paths); nothing was read or written
+#   73  the file could not be written or moved into place
+#
+# LAB_VALUES_ROOT, when set, prefixes every path (the tests run against a
+# temporary tree) and keeps the caller's PATH ahead of the system's. Only the
+# caller's own privileges are ever used, so it gives no one more access.
+
+# Nothing receive or a tool it runs prints may reach the caller, which may
+# log it: from here on stdout and stderr go nowhere.
+if [ "${1:-}" = receive ] || [ "${1:-}" = check ]; then
+    exec >/dev/null 2>&1
+fi
+set -u
+set -o pipefail
+umask 077
+LC_ALL=C
+
+R="${LAB_VALUES_ROOT:-}"
+export PATH="${R:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+DIR="$R/etc/lab-playground"
+FILE="$DIR/deployment.json"
+HOOK="$DIR/on-values"
+BIN="$R/usr/local/sbin/lab-values"
+MAX_BYTES=4096
+MAX_DEPTH=64
+TMP=""
+
+# --- paths ------------------------------------------------------------------
+
+# Set OWNER (uid), MODE (octal) and TYPE of a path without following a
+# symlink. GNU stat's %F names the type: "directory", "regular file",
+# "regular empty file", "symbolic link", ...
+inspect() {
+    local out
+    out="$(stat -c '%u:%a:%F' -- "$1")" || return 1
+    OWNER="${out%%:*}"
+    out="${out#*:}"
+    MODE="${out%%:*}"
+    TYPE="${out#*:}"
+}
+
+# Root's, and no write for group or others.
+root_only_write() {
+    [ "$OWNER" = 0 ] && (( (8#$MODE & 8#022) == 0 ))
+}
+
+is_regular() {
+    [ "$TYPE" = "regular file" ] || [ "$TYPE" = "regular empty file" ]
+}
+
+# A directory on the way to the file or to this script: a real directory
+# (never a symlink to one) that only root can change. Then only root can
+# rename, replace or add what it holds, so what was checked stays what is
+# used.
+safe_parent() {
+    inspect "$1" && [ "$TYPE" = directory ] && root_only_write
+}
+
+# A path that may be absent; if present it must be a regular file (never a
+# symlink) that only root can change.
+safe_file_or_absent() {
+    if ! [ -e "$1" ] && ! [ -L "$1" ]; then
+        return 0
+    fi
+    inspect "$1" && is_regular && root_only_write
+}
+
+# Every path receive relies on, checked before it reads or writes anything:
+#   - /, /etc, /usr, /usr/local, /usr/local/sbin: real directories only root
+#     can change;
+#   - /usr/local/sbin/lab-values: a regular file only root can change;
+#   - /etc/lab-playground: a real directory, root's, mode exactly 0700, so no
+#     one else can even look inside it;
+#   - deployment.json and on-values: absent, or regular files (not symlinks)
+#     only root can change.
+# Together they close the gap between check and use: everything checked can
+# only be changed by root afterwards. mktemp creates the temporary file with
+# O_EXCL, and the rename replaces deployment.json itself, never what a link
+# would point to.
+check_paths() {
+    local parent
+    for parent in "${R:-/}" "$R/etc" "$R/usr" "$R/usr/local" "$R/usr/local/sbin"; do
+        safe_parent "$parent" || return 1
+    done
+    inspect "$BIN" && is_regular && root_only_write || return 1
+    inspect "$DIR" && [ "$TYPE" = directory ] && [ "$OWNER" = 0 ] && [ "$MODE" = 700 ] || return 1
+    safe_file_or_absent "$FILE" || return 1
+    safe_file_or_absent "$HOOK" || return 1
+}
+
+# --- the document -------------------------------------------------------------
+
+# A JSON validator in bash alone: python3 or jq is not on every minimal
+# image. It reads the document from a variable, so no copy of it ever
+# appears in a command line (other users can read those in /proc) or the
+# environment. Strict RFC 8259 grammar, one top-level value, at most
+# MAX_DEPTH nested objects and arrays, no recursion. At the top level it
+# records each member's kind; a top-level key must be written without escapes
+# and appear once, so no reader can see a different "schema" than this one.
+WS_RE=$'^[ \t\n\r]+'
+STRING_RE=$'^"([^"\\\\\t\n\r]|\\\\["\\\\/bfnrt]|\\\\u[0-9a-fA-F]{4})*"'
+NUMBER_RE='^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?'
+LITERAL_RE='^(true|false|null)'
+
+valid_document() {
+    local doc="$1" pos=0 len="${#1}" stack="" state=value token kind text key="" top_key=""
+    local -A members=()
+    local schema="" deployment_kind="" values_kind="" root_kind=""
+    while :; do
+        if [[ ${doc:pos} =~ $WS_RE ]]; then
+            pos=$((pos + ${#BASH_REMATCH[0]}))
+        fi
+        token="${doc:pos:1}"
+        kind=""
+        text=""
+        case "$state" in
+            value)
+                case "$token" in
+                    '{'|'[')
+                        [ "${#stack}" -lt "$MAX_DEPTH" ] || return 1
+                        stack="$stack$token"
+                        pos=$((pos + 1))
+                        if [ "$token" = '{' ]; then
+                            state=first-key
+                        else
+                            state=first-value
+                        fi
+                        ;;
+                    '"')
+                        [[ ${doc:pos} =~ $STRING_RE ]] || return 1
+                        kind=string
+                        ;;
+                    *)
+                        if [[ ${doc:pos} =~ $NUMBER_RE ]]; then
+                            kind=number
+                        elif [[ ${doc:pos} =~ $LITERAL_RE ]]; then
+                            kind=literal
+                        else
+                            return 1
+                        fi
+                        ;;
+                esac
+                if [ -n "$kind" ]; then
+                    text="${BASH_REMATCH[0]}"
+                    pos=$((pos + ${#text}))
+                fi
+                ;;
+            first-value)
+                if [ "$token" = ']' ]; then
+                    stack="${stack%?}"
+                    pos=$((pos + 1))
+                    kind=array
+                else
+                    state=value
+                    continue
+                fi
+                ;;
+            first-key|key)
+                if [ "$state" = first-key ] && [ "$token" = '}' ]; then
+                    stack="${stack%?}"
+                    pos=$((pos + 1))
+                    kind=object
+                else
+                    [[ ${doc:pos} =~ $STRING_RE ]] || return 1
+                    key="${BASH_REMATCH[0]}"
+                    pos=$((pos + ${#key}))
+                    if [ "${#stack}" -eq 1 ]; then
+                        [[ $key != *'\'* ]] || return 1
+                        [ -z "${members["k$key"]+x}" ] || return 1
+                        members["k$key"]=seen
+                        top_key="$key"
+                    fi
+                    if [[ ${doc:pos} =~ $WS_RE ]]; then
+                        pos=$((pos + ${#BASH_REMATCH[0]}))
+                    fi
+                    [ "${doc:pos:1}" = ':' ] || return 1
+                    pos=$((pos + 1))
+                    state=value
+                    continue
+                fi
+                ;;
+            after)
+                case "$token" in
+                    ',')
+                        pos=$((pos + 1))
+                        if [ "${stack: -1}" = '{' ]; then
+                            state=key
+                        else
+                            state=value
+                        fi
+                        continue
+                        ;;
+                    '}'|']')
+                        if [ "$token" = '}' ]; then
+                            [ "${stack: -1}" = '{' ] || return 1
+                            kind=object
+                        else
+                            [ "${stack: -1}" = '[' ] || return 1
+                            kind=array
+                        fi
+                        stack="${stack%?}"
+                        pos=$((pos + 1))
+                        ;;
+                    *)
+                        return 1
+                        ;;
+                esac
+                ;;
+        esac
+        if [ -z "$kind" ]; then
+            continue
+        fi
+        # A value is complete. One directly inside the top-level object is
+        # that object's member for the key read last.
+        if [ -z "$stack" ]; then
+            root_kind="$kind"
+            break
+        fi
+        if [ "$stack" = '{' ]; then
+            case "$top_key" in
+                '"schema"') schema="$kind:$text" ;;
+                '"deployment_id"') deployment_kind="$kind" ;;
+                '"values"') values_kind="$kind" ;;
+            esac
+        fi
+        state=after
+    done
+    if [[ ${doc:pos} =~ $WS_RE ]]; then
+        pos=$((pos + ${#BASH_REMATCH[0]}))
+    fi
+    [ "$pos" -eq "$len" ] && [ "$root_kind" = object ] && [ "$schema" = number:1 ] \
+        && [ "$deployment_kind" = string ] && [ "$values_kind" = object ]
+}
+
+# --- commands -----------------------------------------------------------------
+
+remove_tmp() {
+    if [ -n "$TMP" ]; then
+        rm -f -- "$TMP"
+    fi
+}
+
+receive() {
+    local size other doc has_hook=""
+    check_paths || exit 66
+    if [ -e "$HOOK" ]; then
+        has_hook=1
+    fi
+
+    # The input goes straight into a temporary file in the checked
+    # directory, so it is never held outside root's reach, then is checked
+    # there: head stops after one byte more than the limit, which tells an
+    # oversize input from one of exactly MAX_BYTES.
+    TMP="$(mktemp -- "$DIR/.deployment.json.XXXXXXXXXX")" || exit 73
+    trap remove_tmp EXIT
+    head -c "$((MAX_BYTES + 1))" > "$TMP" || exit 73
+    size="$(wc -c < "$TMP")" || exit 73
+    if [ "$((size))" -lt 1 ] || [ "$((size))" -gt "$MAX_BYTES" ]; then
+        exit 64
+    fi
+    # Bytes outside tab, LF, CR and 0x20-0x7f: control characters (JSON
+    # allows none outside a string's escapes) and anything not ASCII (the
+    # portal escapes every such character; a raw one arrives mangled).
+    other="$(tr -d '\011\012\015\040-\177' < "$TMP" | wc -c)" || exit 73
+    if [ "$((other))" -ne 0 ]; then
+        exit 64
+    fi
+    # No NUL is left, so read keeps every byte. It returns 1 at the end of
+    # input, which is expected.
+    IFS= read -r -d '' doc < "$TMP" || true
+    valid_document "$doc" || exit 64
+    doc=""
+
+    sync -- "$TMP" || exit 73
+    mv -T -f -- "$TMP" "$FILE" || exit 73
+    TMP=""
+
+    if [ -n "$has_hook" ]; then
+        (cd / && exec "$HOOK" "$FILE") </dev/null >/dev/null 2>&1 || exit 65
+    fi
+    exit 0
+}
+
+install_self() {
+    local parent new
+    for parent in "${R:-/}" "$R/etc" "$R/usr" "$R/usr/local" "$R/usr/local/sbin"; do
+        if ! safe_parent "$parent"; then
+            echo "lab-values: $parent is not a directory only root can change" >&2
+            exit 66
+        fi
+    done
+    if [ -L "$DIR" ] || { [ -e "$DIR" ] && ! [ -d "$DIR" ]; }; then
+        echo "lab-values: $DIR exists and is not a directory" >&2
+        exit 66
+    fi
+    if [ -L "$BIN" ] || { [ -e "$BIN" ] && ! [ -f "$BIN" ]; }; then
+        echo "lab-values: $BIN exists and is not a regular file" >&2
+        exit 66
+    fi
+
+    if ! { mkdir -p -- "$DIR" && chown 0:0 -- "$DIR" && chmod 0700 -- "$DIR"; }; then
+        echo "lab-values: cannot create $DIR" >&2
+        exit 73
+    fi
+    # A copy next to the target, then a rename: the receiver is never half
+    # written, and a symlink in its place would be replaced, not followed.
+    new="$(mktemp -- "$R/usr/local/sbin/.lab-values.XXXXXXXXXX")" || exit 73
+    if ! { cat -- "$0" > "$new" && chown 0:0 -- "$new" && chmod 0755 -- "$new" \
+            && mv -T -f -- "$new" "$BIN"; }; then
+        rm -f -- "$new"
+        echo "lab-values: cannot install $BIN" >&2
+        exit 73
+    fi
+    # No image starts out with values.
+    rm -f -- "$FILE" "$DIR"/.deployment.json.*
+    if ! check_paths; then
+        echo "lab-values: the installed paths do not pass the receiver's own check" >&2
+        exit 66
+    fi
+}
+
+case "${1:-}" in
+    receive)
+        [ "$#" -eq 1 ] || exit 64
+        receive
+        ;;
+    check)
+        [ "$#" -eq 1 ] || exit 64
+        check_paths || exit 66
+        ;;
+    install)
+        [ "$#" -eq 1 ] || exit 64
+        install_self
+        ;;
+    *)
+        echo "usage: lab-values receive|check|install" >&2
+        exit 64
+        ;;
+esac

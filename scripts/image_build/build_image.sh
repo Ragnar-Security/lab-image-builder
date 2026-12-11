@@ -45,8 +45,11 @@
 #               BACKEND_RECIPE_KEYS), AWS_DISK_GB GCP_DISK_GB AZURE_DISK_GB
 #               (each overrides DISK_GB on its own backend only; Proxmox
 #               always uses DISK_GB), PAYLOAD_EXCLUDE (space-separated tar
-#               --exclude globs). BASE_<BACKEND> is required for the backend
-#               named (BASE_AZURE only when building on azure).
+#               --exclude globs), LAB_VALUES (no; yes installs the
+#               per-deployment values receiver, guest/lab-values or
+#               guest/lab-values.ps1, before setup). BASE_<BACKEND> is
+#               required for the backend named (BASE_AZURE only when
+#               building on azure).
 #               PAYLOAD_DIR is relative to the recipe; SETUP and VERIFY are
 #               relative to PAYLOAD_DIR.
 #   IMAGE_BUILD_TTL_MINUTES   expiry tagged on build resources (default 240).
@@ -116,7 +119,7 @@ PROG="build_image.sh"
 RECIPE_REQUIRED=(IMAGE_PREFIX OS_FAMILY PAYLOAD_DIR SETUP VERIFY BASE_PROXMOX BASE_AWS BASE_GCP
                  DISK_GB AWS_INSTANCE_TYPE GCP_MACHINE_TYPE PVE_MEMORY_MB PVE_CORES)
 RECIPE_OPTIONAL=(SETUP_PASSES KEEP_SSH GCP_IMAGE_FAMILY AZURE_VM_SIZE AWS_DISK_GB GCP_DISK_GB AZURE_DISK_GB
-                 PAYLOAD_EXCLUDE)
+                 PAYLOAD_EXCLUDE LAB_VALUES)
 BACKEND_FUNCTIONS=(backend_check_config backend_resolve_base backend_start backend_save
                    backend_destroy backend_leftovers backend_destroy_id backend_templates_yaml)
 # The build log, relative to the recipe repo's root. It is excluded from the
@@ -441,6 +444,29 @@ remote_upload() {
   fi
 }
 
+# With LAB_VALUES=yes: install the per-deployment values receiver
+# (guest/lab-values as /usr/local/sbin/lab-values, or guest/lab-values.ps1
+# in C:\ProgramData\LabPlayground), after the payload upload and before
+# setup, so a setup can put its hook next to it. The copy waits outside the
+# payload directory, so it never replaces a payload file of the same name.
+# Each step is idempotent and retried like an upload step.
+remote_install_lab_values() {
+  local deadline=$((SECONDS + SSH_WAIT_SECONDS))
+  [ "$deadline" -le "$BUILD_EXPIRY_DEADLINE" ] || deadline="$BUILD_EXPIRY_DEADLINE"
+  if [ "$OS_FAMILY" = linux ]; then
+    upload_step "$deadline" "copy lab-values" rscp "$SCRIPT_DIR/guest/lab-values" /tmp/image-build-lab-values
+    upload_step "$deadline" "install lab-values" rssh "sudo bash /tmp/image-build-lab-values install"
+    upload_step "$deadline" "remove the lab-values copy" rssh "rm -f /tmp/image-build-lab-values"
+  else
+    upload_step "$deadline" "copy lab-values.ps1" \
+      rscp "$SCRIPT_DIR/guest/lab-values.ps1" C:/image-build-lab-values.ps1
+    upload_step "$deadline" "install lab-values.ps1" \
+      rssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build-lab-values.ps1 -Install"
+    upload_step "$deadline" "remove the lab-values.ps1 copy" \
+      remote_run 'if (Test-Path C:\image-build-lab-values.ps1) { Remove-Item -Force C:\image-build-lab-values.ps1 }'
+  fi
+}
+
 # Wait until SSH answers SSH_STABLE_PROBES times in a row, SSH_POLL_SECONDS
 # apart; a failed probe starts the count again. $1 is the deadline (in
 # $SECONDS), $2 the error if it passes first. One answer is not enough: on a
@@ -592,15 +618,19 @@ ensure_payload() {
 }
 
 # Called under `||`, where errexit is off: every step chains explicitly.
+# With LAB_VALUES=yes the seal also checks the values receiver's installation.
 remote_seal() {
   if [ "$OS_FAMILY" = linux ]; then
+    local lab_values=""
+    if [ "$LAB_VALUES" = yes ]; then lab_values=" lab-values"; fi
     rscp "$SCRIPT_DIR/seal_linux.sh" /tmp/image-build/seal_linux.sh || return
-    rssh "sudo bash /tmp/image-build/seal_linux.sh $KEEP_SSH"
+    rssh "sudo bash /tmp/image-build/seal_linux.sh $KEEP_SSH$lab_values"
   else
-    local keep=""
+    local keep="" lab_values=""
     if [ "$KEEP_SSH" = yes ]; then keep=" -KeepSsh"; fi
+    if [ "$LAB_VALUES" = yes ]; then lab_values=" -LabValues"; fi
     rscp "$SCRIPT_DIR/seal_windows.ps1" C:/image-build/seal_windows.ps1 || return
-    rssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build\\seal_windows.ps1$keep"
+    rssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build\\seal_windows.ps1$keep$lab_values"
   fi
 }
 
@@ -824,8 +854,10 @@ SETUP_PASSES="${SETUP_PASSES:-1}"
 KEEP_SSH="${KEEP_SSH:-no}"
 GCP_IMAGE_FAMILY="${GCP_IMAGE_FAMILY:-$IMAGE_PREFIX}"
 PAYLOAD_EXCLUDE="${PAYLOAD_EXCLUDE:-}"
+LAB_VALUES="${LAB_VALUES:-no}"
 case "$OS_FAMILY" in linux|windows) ;; *) config_error "OS_FAMILY must be linux or windows (got '$OS_FAMILY')" ;; esac
 case "$KEEP_SSH" in yes|no) ;; *) config_error "KEEP_SSH must be yes or no (got '$KEEP_SSH')" ;; esac
+case "$LAB_VALUES" in yes|no) ;; *) config_error "LAB_VALUES must be yes or no (got '$LAB_VALUES')" ;; esac
 for key in SETUP_PASSES DISK_GB PVE_MEMORY_MB PVE_CORES; do
   is_posint "${!key}" || config_error "$key must be a positive integer (got '${!key}')"
 done
@@ -922,6 +954,12 @@ wait_ssh "$SSH_WAIT_SECONDS"
 
 STEP="upload payload"
 remote_upload "$PAYLOAD_PATH"
+
+if [ "$LAB_VALUES" = yes ]; then
+  STEP="install lab-values"
+  log "LAB_VALUES=yes: installing the per-deployment values receiver before setup"
+  remote_install_lab_values
+fi
 
 for ((pass = 1; pass <= SETUP_PASSES; pass++)); do
   STEP="setup pass $pass/$SETUP_PASSES"

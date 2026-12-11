@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Seal a Linux build VM just before its image is saved.
 #
-# Usage: seal_linux.sh <yes|no>      (keep_ssh)
+# Usage: seal_linux.sh <yes|no> [lab-values]      (keep_ssh, then LAB_VALUES=yes)
 #
 # Removes the uploaded payload, empties the build key, and strips the identity
 # the image would otherwise share with the build VM. Fails (exit 1) if any
 # payload file is still present, so the build stops before the image is saved.
+# Always removes a per-deployment values file and fails if one survives; with
+# lab-values it also fails unless the values receiver is installed as
+# guest/lab-values requires.
 # Every path is prefixed with ${SEAL_ROOT:-} so tests can run against a temp tree.
 set -euo pipefail
 
@@ -13,6 +16,11 @@ keep_ssh="${1:-}"
 case "$keep_ssh" in
   yes|no) ;;
   *) echo "seal_linux.sh: keep_ssh must be 'yes' or 'no' (got '${keep_ssh}')" >&2; exit 2 ;;
+esac
+lab_values="${2:-}"
+case "$lab_values" in
+  ''|lab-values) ;;
+  *) echo "seal_linux.sh: the second argument may only be 'lab-values' (got '${lab_values}')" >&2; exit 2 ;;
 esac
 
 R="${SEAL_ROOT:-}"
@@ -105,7 +113,43 @@ for f in "$R"/root/.bash_history "$R"/home/*/.bash_history; do
   truncate -s 0 "$f"
 done
 
-# 8. Self-check: the payload must be gone.
+# 8. Per-deployment values (guest/lab-values): a values file belongs to one
+#    deployment and never ships in an image, nor does a temporary one. With
+#    lab-values (the recipe set LAB_VALUES=yes) the installation must also be
+#    one the receiver accepts, so a bad one stops this build instead of every
+#    deployment of the image.
+values_dir="$R/etc/lab-playground"
+rm -f "$values_dir/deployment.json" "$values_dir"/.deployment.json.* || true
+leftover=""
+for f in "$values_dir/deployment.json" "$values_dir"/.deployment.json.*; do
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    leftover="$leftover $f"
+  fi
+done
+if [ -n "$leftover" ]; then
+  echo "seal_linux.sh: a per-deployment values file survives:$leftover" >&2
+  exit 1
+fi
+if [ "$lab_values" = lab-values ]; then
+  receiver="$R/usr/local/sbin/lab-values"
+  if [ -L "$receiver" ] || ! [ -f "$receiver" ] || [ "$(stat -c '%u:%a' -- "$receiver")" != 0:755 ]; then
+    echo "seal_linux.sh: lab-values: $receiver must be a regular file, owned by root, mode 0755" >&2
+    exit 1
+  fi
+  # Root runs a hook with any execute bit; without one every delivery fails.
+  if [ -e "$values_dir/on-values" ] && ! [ -x "$values_dir/on-values" ]; then
+    echo "seal_linux.sh: lab-values: $values_dir/on-values is not executable" >&2
+    exit 1
+  fi
+  rc=0
+  LAB_VALUES_ROOT="$R" "$receiver" check || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "seal_linux.sh: lab-values: '$receiver check' refused the installation (exit $rc): $values_dir must be root's, mode 0700, and on-values a regular root file no one else can write" >&2
+    exit 1
+  fi
+fi
+
+# 9. Self-check: the payload must be gone.
 if [ -e "$R/tmp/image-build" ]; then
   echo "seal_linux.sh: /tmp/image-build still exists after removal" >&2
   exit 1

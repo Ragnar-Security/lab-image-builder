@@ -89,10 +89,13 @@ function Get-LabValuesSddl {
 
 # Findings for the security descriptor (SDDL) of a path that holds or runs
 # the values: an untrusted owner (an owner may always rewrite the DACL), no
-# DACL, and any ACE at all for another SID: allow or deny, read or write,
-# inherited or inherit-only.
+# DACL, any ACE at all for another SID (allow or deny, read or write,
+# inherited or inherit-only), a deny ACE for a trusted SID, and no ACE that
+# gives SYSTEM, which runs the receiver, full control of the object itself.
+# -RequireProtected also requires a protected DACL (nothing inherited), as
+# -Install sets on the directory and the receiver.
 function Get-LabValuesSddlFinding {
-    param([string]$Sddl, [string]$Label, [string[]]$Trusted)
+    param([string]$Sddl, [string]$Label, [string[]]$Trusted, [switch]$RequireProtected)
     $sd = New-Object System.Security.AccessControl.RawSecurityDescriptor $Sddl
     if ($null -eq $sd.Owner) {
         "${Label}: no owner"
@@ -103,13 +106,26 @@ function Get-LabValuesSddlFinding {
         "${Label}: no DACL"
         return
     }
+    if ($RequireProtected -and -not ($sd.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)) {
+        "${Label}: DACL not protected"
+    }
+    $systemFull = $false
     foreach ($ace in $sd.DiscretionaryAcl) {
         if ($ace -isnot [System.Security.AccessControl.KnownAce]) {
             "${Label}: unreadable ACE $($ace.AceType)"
-        } elseif ($Trusted -notcontains $ace.SecurityIdentifier.Value) {
-            "${Label}: ACE for $($ace.SecurityIdentifier.Value)"
+            continue
+        }
+        $sid = $ace.SecurityIdentifier.Value
+        if ($Trusted -notcontains $sid) {
+            "${Label}: ACE for $sid"
+        } elseif ($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) {
+            "${Label}: deny ACE for $sid"
+        } elseif ($sid -eq 'S-1-5-18' -and ($ace.AccessMask -band 0x1f01ff) -eq 0x1f01ff -and
+                -not ([int]$ace.AceFlags -band [int][System.Security.AccessControl.AceFlags]::InheritOnly)) {
+            $systemFull = $true
         }
     }
+    if (-not $systemFull) { "${Label}: SYSTEM lacks full control" }
 }
 
 # Findings for the directory's parent: an untrusted owner, no DACL, or
@@ -139,7 +155,7 @@ function Get-LabValuesParentFinding {
 # Findings for one path: missing (unless -Optional), a reparse point (a
 # symlink or junction), the wrong kind, and its security descriptor.
 function Get-LabValuesPathFinding {
-    param([string]$Path, [switch]$IsDirectory, [switch]$Optional, [string[]]$Trusted)
+    param([string]$Path, [switch]$IsDirectory, [switch]$Optional, [switch]$RequireProtected, [string[]]$Trusted)
     $attributes = Get-LabValuesAttribute $Path
     if ($null -eq $attributes) {
         if (-not $Optional) { "${Path}: missing" }
@@ -153,18 +169,22 @@ function Get-LabValuesPathFinding {
         "${Path}: the wrong kind of entry"
         return
     }
-    Get-LabValuesSddlFinding -Sddl (Get-LabValuesSddl $Path) -Label $Path -Trusted $Trusted
+    Get-LabValuesSddlFinding -Sddl (Get-LabValuesSddl $Path) -Label $Path -Trusted $Trusted -RequireProtected:$RequireProtected
 }
 
 # Every path -Receive relies on, checked before it reads or writes anything:
 #   - the parent (C:\ProgramData): a plain directory where no other SID may
 #     delete or rename the directory;
-#   - the directory, lab-values.ps1, and deployment.json and on-values.ps1
-#     when present: no reparse point, owned by a trusted SID, and no ACE for
-#     anyone else.
+#   - the directory and lab-values.ps1: no reparse point, owned by a trusted
+#     SID, a protected DACL with no ACE for anyone else and full control for
+#     SYSTEM;
+#   - deployment.json and on-values.ps1 when present: the same, except that
+#     their DACL may be inherited from the directory.
 # Together they close the gap between check and use: only SYSTEM and
-# Administrators can change anything checked afterwards. The temporary file
-# is created new (it must not exist) with its ACL in the create call.
+# Administrators can change anything checked afterwards. The checks stop at
+# the first unsafe path on the way down, so nothing is read through a
+# reparse point or a directory others control. The temporary file is created
+# new (it must not exist) with its ACL in the create call.
 function Get-LabValuesFinding {
     param([string]$Directory, [string]$AdminSid)
     $trusted = Get-LabValuesTrusted $AdminSid
@@ -173,13 +193,27 @@ function Get-LabValuesFinding {
     if ($null -eq $attributes -or ($attributes -band [System.IO.FileAttributes]::ReparsePoint) -or
             -not ($attributes -band [System.IO.FileAttributes]::Directory)) {
         "${parent}: not a plain directory"
-    } else {
-        Get-LabValuesParentFinding -Sddl (Get-LabValuesSddl $parent) -Label $parent -Trusted $trusted
+        return
     }
-    Get-LabValuesPathFinding -Path $Directory -IsDirectory -Trusted $trusted
-    Get-LabValuesPathFinding -Path (Join-Path $Directory 'lab-values.ps1') -Trusted $trusted
+    $findings = @(Get-LabValuesParentFinding -Sddl (Get-LabValuesSddl $parent) -Label $parent -Trusted $trusted)
+    if (-not $findings.Count) {
+        $findings = @(Get-LabValuesPathFinding -Path $Directory -IsDirectory -RequireProtected -Trusted $trusted)
+    }
+    if ($findings.Count) {
+        $findings
+        return
+    }
+    Get-LabValuesPathFinding -Path (Join-Path $Directory 'lab-values.ps1') -RequireProtected -Trusted $trusted
     Get-LabValuesPathFinding -Path (Join-Path $Directory 'deployment.json') -Optional -Trusted $trusted
     Get-LabValuesPathFinding -Path (Join-Path $Directory 'on-values.ps1') -Optional -Trusted $trusted
+}
+
+# A name the receiver writes: deployment.json or one of its temporary files.
+# NTFS names are case-insensitive, so the match is too.
+function Test-LabValuesFileName {
+    param([string]$Name)
+    [string]::Equals($Name, 'deployment.json', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $Name.StartsWith('.deployment.json.', [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 # Owner $AdminSid and a protected DACL (nothing inherited): SYSTEM and
@@ -336,27 +370,28 @@ function New-LabValuesTempFile {
         [System.IO.FileOptions]::None, $security)
 }
 
-# Write $Text as UTF-8 without a BOM (for ASCII, the input's exact bytes) to
-# a new temporary file in $Directory, flush it to disk, then move it into
-# place as deployment.json. The temporary file is removed on any failure.
+# Write $Bytes to a new temporary file in $Directory, flush it to disk, then
+# put it in place as deployment.json in one step: File.Replace when a
+# previous file exists (ReplaceFile, which keeps the previous file intact if
+# it fails), File.Move otherwise. The temporary file is removed on any
+# failure.
 function Write-LabValuesFile {
-    param([string]$Directory, [string]$Text, [string]$AdminSid)
+    param([string]$Directory, [byte[]]$Bytes, [string]$AdminSid)
     $target = Join-Path $Directory 'deployment.json'
     $temp = Join-Path $Directory ('.deployment.json.' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
         $stream = New-LabValuesTempFile -Path $temp -AdminSid $AdminSid
         try {
-            $bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($Text)
-            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Write($Bytes, 0, $Bytes.Length)
             $stream.Flush($true)
         } finally {
             $stream.Dispose()
         }
-        # .NET Framework cannot move over an existing file. The old one is
-        # checked (a regular file, administrators only), and no one else can
-        # create an entry here between the delete and the move.
-        if ($null -ne (Get-LabValuesAttribute $target)) { [System.IO.File]::Delete($target) }
-        [System.IO.File]::Move($temp, $target)
+        if ($null -ne (Get-LabValuesAttribute $target)) {
+            [System.IO.File]::Replace($temp, $target, $null)
+        } else {
+            [System.IO.File]::Move($temp, $target)
+        }
     } finally {
         if ($null -ne (Get-LabValuesAttribute $temp)) {
             try { [System.IO.File]::Delete($temp) } catch { }
@@ -364,15 +399,31 @@ function Write-LabValuesFile {
     }
 }
 
+# deployment.json is in place: a plain file, administrators only, holding
+# exactly $Bytes.
+function Test-LabValuesDelivered {
+    param([string]$File, [byte[]]$Bytes, [string]$AdminSid)
+    if (@(Get-LabValuesPathFinding -Path $File -Trusted (Get-LabValuesTrusted $AdminSid)).Count) { return $false }
+    $now = [System.IO.File]::ReadAllBytes($File)
+    return ([Convert]::ToBase64String($now) -ceq [Convert]::ToBase64String($Bytes))
+}
+
 # Run the hook in a PowerShell of its own (the one running this script) with
-# $ErrorActionPreference = 'Stop', so an error it does not handle ends it;
-# stdin closed, and stdout and stderr read and dropped, so nothing it prints
-# reaches the caller. Returns its exit code: 1 for an unhandled error, N for
-# `exit N`, and a native command's code when one failed last.
+# $ErrorActionPreference = 'Stop', stdin closed, and stdout and stderr read
+# and dropped, so nothing it prints reaches the caller. Returns its exit
+# code, non-zero when:
+#   - an error ends it (65), or it writes an error record it lets through
+#     even with -ErrorAction Continue (65; one it handles with try/catch or
+#     -ErrorAction SilentlyContinue does not count). Windows PowerShell 5.1
+#     turns a native command's stderr into an error record here, so that
+#     fails it too;
+#   - it ends with `exit N` (N), or a native command it ran last failed.
+# Only the exit code comes back, never the error's text.
 function Invoke-LabValuesHook {
     param([string]$Hook, [string]$File)
-    $command = '$ErrorActionPreference = ''Stop''; $global:LASTEXITCODE = 0; & ''' + $Hook.Replace("'", "''") +
-        ''' ''' + $File.Replace("'", "''") + '''; exit $LASTEXITCODE'
+    $command = '$ErrorActionPreference = ''Stop''; $global:LASTEXITCODE = 0; try { & ''' +
+        $Hook.Replace("'", "''") + ''' ''' + $File.Replace("'", "''") + ''' 2>&1 | ForEach-Object { ' +
+        'if ($_ -is [System.Management.Automation.ErrorRecord]) { exit 65 } } } catch { exit 65 }; exit $LASTEXITCODE'
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
@@ -412,15 +463,19 @@ function Invoke-LabValuesReceive {
 
     $script:FailCode = 73
     $file = Join-Path $Directory 'deployment.json'
-    Write-LabValuesFile -Directory $Directory -Text $text -AdminSid $AdminSid
+    # ASCII only, so these are the input's exact bytes.
+    $bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($text)
     $text = $null
-    if (@(Get-LabValuesPathFinding -Path $file -Trusted (Get-LabValuesTrusted $AdminSid)).Count) {
-        throw 'the file is not administrators only'
-    }
+    Write-LabValuesFile -Directory $Directory -Bytes $bytes -AdminSid $AdminSid
+    if (-not (Test-LabValuesDelivered -File $file -Bytes $bytes -AdminSid $AdminSid)) { throw 'not delivered' }
 
     if ($hasHook) {
         $script:FailCode = 65
         if ((Invoke-LabValuesHook -Hook $hook -File $file) -ne 0) { throw 'the hook failed' }
+        # The hook runs as SYSTEM with the file's path. Exit 0 promises that
+        # the delivered document is in place, so a hook that moved, changed
+        # or replaced it failed.
+        if (-not (Test-LabValuesDelivered -File $file -Bytes $bytes -AdminSid $AdminSid)) { throw 'the hook changed the file' }
     }
 }
 
@@ -452,11 +507,16 @@ function Invoke-LabValuesInstall {
         [System.IO.File]::Copy($Source, $receiver, $true)
     }
     Protect-LabValuesPath -Path $receiver -AdminSid $AdminSid
-    # No image starts out with values.
+    # No image starts out with values. Only plain files are removed: a
+    # directory or reparse point by one of these names is refused, never
+    # followed.
     foreach ($item in @(Get-ChildItem -LiteralPath $Directory -Force)) {
-        if ($item.Name -ceq 'deployment.json' -or $item.Name.StartsWith('.deployment.json.')) {
-            Remove-Item -LiteralPath $item.FullName -Recurse -Force
+        if (-not (Test-LabValuesFileName $item.Name)) { continue }
+        if ($item.Attributes -band ([System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::ReparsePoint)) {
+            $script:FailCode = 66
+            throw "$($item.FullName) is not a plain file"
         }
+        Remove-Item -LiteralPath $item.FullName -Force
     }
 
     $script:FailCode = 66

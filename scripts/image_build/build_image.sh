@@ -349,6 +349,8 @@ ssh_setup() {
 
 # One command line on the build VM, as the SSH user. Its output goes to stderr.
 rssh() { mutate ssh -n "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$SSH_TARGET" "$1" >&2; }
+# The same, with local file $1 as the remote command's stdin.
+rssh_input() { mutate ssh "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$SSH_TARGET" "$2" <"$1" >&2; }
 rscp() { mutate scp "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$1" "$SSH_TARGET:$2" >&2; }
 
 # A command as root (Linux) or in PowerShell (Windows).
@@ -447,23 +449,29 @@ remote_upload() {
 # With LAB_VALUES=yes: install the per-deployment values receiver
 # (guest/lab-values as /usr/local/sbin/lab-values, or guest/lab-values.ps1
 # in C:\ProgramData\LabPlayground), after the payload upload and before
-# setup, so a setup can put its hook next to it. The copy waits outside the
-# payload directory, so it never replaces a payload file of the same name.
-# Each step is idempotent and retried like an upload step.
+# setup, so a setup can put its hook next to it. The receiver travels as the
+# stdin of the one SSH command that installs it: that command writes it into
+# a directory it has just created under a random name, readable only by
+# root (Linux) or SYSTEM and Administrators (Windows, the ACL set in the
+# create call), runs its install, and removes the directory. No step leaves
+# it at a path a guest user could know or claim in advance. The command is
+# idempotent and retried like an upload step.
+LAB_VALUES_INSTALL_LINUX='umask 077; d="$(mktemp -d)" || exit 1; rc=0; cat > "$d/lab-values" && bash "$d/lab-values" install || rc=$?; rm -rf -- "$d"; exit "$rc"'
+# One line, no double quote: Windows OpenSSH hands it to cmd.exe.
+LAB_VALUES_INSTALL_WINDOWS="$(cat <<'EOF'
+$ErrorActionPreference = 'Stop'; $rc = 1; $d = $null; try { $t = [Console]::In.ReadToEnd(); $s = New-Object System.Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'); $d = Join-Path $env:ProgramData ('image-build-' + [guid]::NewGuid().ToString('N')); [void][System.IO.Directory]::CreateDirectory($d, $s); $f = Join-Path $d 'lab-values.ps1'; [System.IO.File]::WriteAllText($f, $t); powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $f -Install; $rc = $LASTEXITCODE } finally { if ($d -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Recurse -Force } }; exit $rc
+EOF
+)"
 remote_install_lab_values() {
   local deadline=$((SECONDS + SSH_WAIT_SECONDS))
   [ "$deadline" -le "$BUILD_EXPIRY_DEADLINE" ] || deadline="$BUILD_EXPIRY_DEADLINE"
   if [ "$OS_FAMILY" = linux ]; then
-    upload_step "$deadline" "copy lab-values" rscp "$SCRIPT_DIR/guest/lab-values" /tmp/image-build-lab-values
-    upload_step "$deadline" "install lab-values" rssh "sudo bash /tmp/image-build-lab-values install"
-    upload_step "$deadline" "remove the lab-values copy" rssh "rm -f /tmp/image-build-lab-values"
+    upload_step "$deadline" "install lab-values" \
+      rssh_input "$SCRIPT_DIR/guest/lab-values" "sudo bash -c $(sq "$LAB_VALUES_INSTALL_LINUX")"
   else
-    upload_step "$deadline" "copy lab-values.ps1" \
-      rscp "$SCRIPT_DIR/guest/lab-values.ps1" C:/image-build-lab-values.ps1
     upload_step "$deadline" "install lab-values.ps1" \
-      rssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build-lab-values.ps1 -Install"
-    upload_step "$deadline" "remove the lab-values.ps1 copy" \
-      remote_run 'if (Test-Path C:\image-build-lab-values.ps1) { Remove-Item -Force C:\image-build-lab-values.ps1 }'
+      rssh_input "$SCRIPT_DIR/guest/lab-values.ps1" \
+      "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$LAB_VALUES_INSTALL_WINDOWS\""
   fi
 }
 

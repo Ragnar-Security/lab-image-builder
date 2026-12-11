@@ -1180,7 +1180,8 @@ def test_ps1_install_and_receive_write_exact_bytes_and_run_the_hook_silently(lab
 def test_ps1_install_is_idempotent_and_removes_values(lab_values):
     lv = lab_values
     assert _receive(lv, DOC).returncode == 0
-    (lv.dir / ".deployment.json.0123abcd.tmp").write_bytes(DOC)
+    # NTFS names are case-insensitive: so is what counts as a values file.
+    (lv.dir / ".DEPLOYMENT.Json.0123abcd.tmp").write_bytes(DOC)
     _hook(lv, _hook_copy(lv))
     again = subprocess.run(_powershell() + ["-File", str(LAB_VALUES_PS1), "-Install", "-Directory", str(lv.dir),
                                             "-AdminSid", lv.me], capture_output=True, timeout=120)
@@ -1245,23 +1246,96 @@ def test_ps1_refuses_extra_ace_on_hook(lab_values, target, grant):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="RawSecurityDescriptor only parses SDDL on Windows")
-@pytest.mark.parametrize("sddl,want", [
-    ("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", []),
-    ("O:SYD:P(A;OICI;FA;;;SY)", []),
-    ("O:BAD:", []),                                                     # empty DACL: no one
-    ("O:BA", ["no DACL"]),                                              # null DACL: everyone
-    ("O:BUD:P(A;;FA;;;SY)", ["owner S-1-5-32-545"]),
-    ("O:BAD:P(A;;FA;;;SY)(A;;FR;;;BU)", ["ACE for S-1-5-32-545"]),      # read counts
-    ("O:BAD:P(A;;FA;;;SY)(D;;WD;;;WD)", ["ACE for S-1-1-0"]),           # a deny counts
-    ("O:BAD:(A;ID;FA;;;SY)(A;ID;0x1200a9;;;AU)", ["ACE for S-1-5-11"]),  # inherited counts
-    ("O:BAD:P(A;OICIIO;GA;;;CO)", ["ACE for S-1-3-0"]),                 # inherit-only counts
+@pytest.mark.parametrize("sddl,args,want", [
+    ("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", "", []),
+    ("O:SYD:P(A;OICI;FA;;;SY)", "", []),
+    ("O:BAD:", "", ["SYSTEM lacks full control"]),                          # empty DACL: no one
+    ("O:BA", "", ["no DACL"]),                                              # null DACL: everyone
+    ("O:BUD:P(A;;FA;;;SY)", "", ["owner S-1-5-32-545"]),
+    ("O:BAD:P(A;;FA;;;SY)(A;;FR;;;BU)", "", ["ACE for S-1-5-32-545"]),      # read counts
+    ("O:BAD:P(A;;FA;;;SY)(D;;WD;;;WD)", "", ["ACE for S-1-1-0"]),           # a deny counts
+    ("O:BAD:(A;ID;FA;;;SY)(A;ID;0x1200a9;;;AU)", "", ["ACE for S-1-5-11"]),  # inherited counts
+    ("O:BAD:P(A;OICIIO;GA;;;CO)", "", ["ACE for S-1-3-0", "SYSTEM lacks full control"]),  # inherit-only counts
+    # Trusted SIDs only, yet SYSTEM, which runs the receiver, is shut out.
+    ("O:BAD:P(A;;FA;;;BA)", "", ["SYSTEM lacks full control"]),
+    ("O:BAD:P(D;;FA;;;SY)(A;;FA;;;SY)(A;;FA;;;BA)", "", ["deny ACE for S-1-5-18"]),
+    ("O:BAD:P(A;;FR;;;SY)(A;;FA;;;BA)", "", ["SYSTEM lacks full control"]),
+    ("O:BAD:P(A;OICIIO;FA;;;SY)(A;;FA;;;BA)", "", ["SYSTEM lacks full control"]),
+    ("O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)", "", []),
+    ("O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)", "-RequireProtected", ["DACL not protected"]),
 ])
-def test_ps1_lab_values_sddl_findings(tmp_path, sddl, want):
+def test_ps1_lab_values_sddl_findings(tmp_path, sddl, args, want):
     result, out = _ps_file(tmp_path, f". '{LAB_VALUES_PS1}' -FunctionsOnly\n"
-                                     f"Get-LabValuesSddlFinding -Sddl '{sddl}' -Label x "
+                                     f"Get-LabValuesSddlFinding -Sddl '{sddl}' -Label x {args} "
                                      "-Trusted @('S-1-5-18', 'S-1-5-32-544') | ForEach-Object { \"finding: $_\" }\n'end'\n")
     assert result.returncode == 0 and "end" in out, out
     assert [line[len("finding: x: "):] for line in out.splitlines() if line.startswith("finding: ")] == want, out
+
+
+def _set_sddl(lv, path: Path, dacl: str) -> None:
+    """Give `path` owner this user and the DACL `dacl`, where ME stands for
+    this user's SID."""
+    dacl = dacl.replace("ME", lv.me)
+    kind = "Directory" if path.is_dir() else "File"
+    result, out = _ps_file(lv.tmp / "set-sddl", (
+        f"$s = New-Object System.Security.AccessControl.{kind}Security\n"
+        f"$s.SetSecurityDescriptorSddlForm('O:{lv.me}{dacl}', 'Owner, Access')\n"
+        f"[System.IO.{kind}]::SetAccessControl('{path}', $s)\n"))
+    assert result.returncode == 0, out
+
+
+# ACLs that name only SYSTEM and Administrators (this user), yet are not the
+# ACL the receiver needs: SYSTEM shut out, or the DACL left unprotected.
+SYSTEM_BLOCKED = {
+    "dir-no-system": (".", "D:P(A;OICI;FA;;;ME)"),
+    "dir-system-denied": (".", "D:P(D;OICI;FA;;;SY)(A;OICI;FA;;;SY)(A;OICI;FA;;;ME)"),
+    "dir-unprotected": (".", "D:(A;OICI;FA;;;SY)(A;OICI;FA;;;ME)"),
+    "receiver-no-system": ("lab-values.ps1", "D:P(A;;FA;;;ME)"),
+    "receiver-system-read-only": ("lab-values.ps1", "D:P(A;;FR;;;SY)(A;;FA;;;ME)"),
+    "receiver-unprotected": ("lab-values.ps1", "D:(A;;FA;;;SY)(A;;FA;;;ME)"),
+    "hook-system-denied": ("on-values.ps1", "D:(D;;FA;;;SY)(A;;FA;;;SY)(A;;FA;;;ME)"),
+}
+
+
+@requires_ntfs_acl
+@pytest.mark.parametrize("name", sorted(SYSTEM_BLOCKED))
+def test_ps1_check_refuses_an_acl_that_blocks_system(lab_values, name):
+    lv = lab_values
+    _hook(lv, _hook_copy(lv))
+    where, dacl = SYSTEM_BLOCKED[name]
+    _set_sddl(lv, lv.dir / where, dacl)
+    for mode in ("-Receive", "-Check"):
+        result = _receive(lv, DOC, None, mode)
+        assert result.returncode == 66, (mode, result)
+        _silent(result)
+    assert not (lv.dir / "deployment.json").exists() and not lv.saw.exists()
+
+
+@requires_ntfs_acl
+@pytest.mark.parametrize("name", sorted(SYSTEM_BLOCKED) + ["hook-users-read", "dir-junction"])
+def test_seal_windows_never_runs_a_receiver_it_has_not_checked(lab_values, name):
+    # The seal checks the installation itself before it runs anything from
+    # the image: here the receiver only leaves a marker.
+    lv = lab_values
+    _hook(lv, _hook_copy(lv))
+    marker = lv.tmp / "receiver-ran"
+    (lv.dir / "lab-values.ps1").write_text(f"Set-Content -LiteralPath '{marker}' -Value ran\n")
+    directory = lv.dir
+    if name == "hook-users-read":
+        subprocess.run(["icacls", str(lv.dir / "on-values.ps1"), "/grant", "*S-1-5-32-545:(R)"],
+                       capture_output=True, timeout=60, check=True)
+    elif name == "dir-junction":
+        directory = lv.root / "Linked"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(directory), str(lv.dir)], capture_output=True,
+                       timeout=60, check=True)
+    else:
+        where, dacl = SYSTEM_BLOCKED[name]
+        _set_sddl(lv, lv.dir / where, dacl)
+    result, out = _seal_windows(lv.tmp / "h", f"Assert-LabValuesInstall -Directory '{directory}' -AdminSid '{lv.me}'\n"
+                                              "'not reached'\n")
+    assert result.returncode != 0 and "not reached" not in out, out
+    assert "not installed as the receiver requires, so it was not run" in out, out
+    assert not marker.exists()
 
 
 @requires_ntfs_acl
@@ -1345,15 +1419,35 @@ def test_ps1_write_failure_exits_73(lab_values):
 @pytest.mark.parametrize("hook", [
     "throw 'hook failed: F{x}'",
     "Write-Error 'hook failed: F{x}'",
+    "Write-Error 'hook failed: F{x}' -ErrorAction Continue; exit 0",
+    "$ErrorActionPreference = 'Continue'; Get-Item -LiteralPath 'C:\\no\\such\\path'; exit 0",
     "Write-Output 'F{x}'; exit 3",
     "Get-Item -LiteralPath 'C:\\no\\such\\path'",
     "cmd.exe /c exit 5",
-], ids=["throw", "write-error", "exit-3", "cmdlet-error", "native-exit-5"])
+    "cmd.exe /c 'echo F{x} 1>&2'; exit 0",
+    "Remove-Item -LiteralPath $args[0]",
+    "[System.IO.File]::WriteAllText($args[0], 'other')",
+], ids=["throw", "write-error", "nonterminating-error", "error-under-continue", "exit-3", "cmdlet-error",
+        "native-exit-5", "native-stderr", "removes-file", "changes-file"])
 def test_ps1_hook_failure_is_a_failed_delivery(lab_values, hook):
     lv = lab_values
     _hook(lv, hook + "\n")
     result = _receive(lv, DOC)
     assert result.returncode == 65, result
+    _silent(result)
+
+
+@requires_ntfs_acl
+@pytest.mark.parametrize("hook", [
+    "try { Get-Item -LiteralPath 'C:\\no\\such\\path' } catch { }",
+    "Get-Item -LiteralPath 'C:\\no\\such\\path' -ErrorAction SilentlyContinue",
+    "[Console]::Error.WriteLine('F{x}')",
+], ids=["caught", "silently-continue", "console-stderr"])
+def test_ps1_hook_errors_it_handles_do_not_fail_delivery(lab_values, hook):
+    lv = lab_values
+    _hook(lv, hook + "\n")
+    result = _receive(lv, DOC)
+    assert result.returncode == 0, result
     _silent(result)
     assert (lv.dir / "deployment.json").read_bytes() == DOC
 
@@ -1363,9 +1457,11 @@ def test_seal_windows_removes_values_file(tmp_path):
 
     def fill():
         directory.mkdir(exist_ok=True)
-        for name in ("deployment.json", ".deployment.json.0123abcd.tmp", "lab-values.ps1", "on-values.ps1"):
+        for name in ("Deployment.JSON", ".DEPLOYMENT.json.0123abcd.tmp", ".deployment.json.4567.tmp",
+                     "lab-values.ps1", "on-values.ps1"):
             (directory / name).write_bytes(DOC)
 
+    # NTFS names are case-insensitive: so is what counts as a values file.
     fill()
     result, out = _seal_windows(tmp_path / "h1", f"Remove-LabValuesFile -Directory '{directory}'\n'done'\n")
     assert result.returncode == 0 and "done" in out, out
@@ -1378,24 +1474,77 @@ def test_seal_windows_removes_values_file(tmp_path):
     result, out = _seal_windows(tmp_path / "h3", "function Remove-Item { }\n"
                                                  f"Remove-LabValuesFile -Directory '{directory}'\n'not reached'\n")
     assert result.returncode != 0 and "not reached" not in out, out
-    assert "still present after removal" in out and "deployment.json" in out, out
+    assert "still present after removal" in out and "Deployment.JSON" in out and ".DEPLOYMENT.json" in out, out
+
+
+@requires_ntfs_acl
+@pytest.mark.parametrize("setup", ["directory-junction", "file-named-junction", "file-named-directory"])
+def test_seal_windows_removes_nothing_through_a_reparse_point(tmp_path, setup):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "deployment.json").write_bytes(DOC)
+    directory = tmp_path / "LabPlayground"
+    if setup == "directory-junction":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(directory), str(outside)], capture_output=True,
+                       timeout=60, check=True)
+    else:
+        directory.mkdir()
+        entry = directory / "deployment.json"
+        if setup == "file-named-junction":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(entry), str(outside)], capture_output=True,
+                           timeout=60, check=True)
+        else:
+            entry.mkdir()
+            (entry / "inner").write_bytes(DOC)
+    result, out = _seal_windows(tmp_path / "h", f"Remove-LabValuesFile -Directory '{directory}'\n'not reached'\n")
+    assert result.returncode != 0 and "not reached" not in out, out
+    assert (outside / "deployment.json").read_bytes() == DOC
+    if setup == "file-named-directory":
+        assert (directory / "deployment.json" / "inner").read_bytes() == DOC
 
 
 @requires_ntfs_acl
 def test_seal_windows_checks_the_lab_values_installation(lab_values):
     lv = lab_values
     _hook(lv, _hook_copy(lv))
-    check = f"Assert-LabValuesInstall -Directory '{lv.dir}' -Arguments @('-AdminSid', '{lv.me}')\n"
+    check = f"Assert-LabValuesInstall -Directory '{lv.dir}' -AdminSid '{lv.me}'\n"
     result, out = _seal_windows(lv.tmp / "h1", check + "'passed'\n")
     assert result.returncode == 0 and "passed" in out, out
-    subprocess.run(["icacls", str(lv.dir / "on-values.ps1"), "/grant", "*S-1-5-32-545:(R)"], capture_output=True,
-                   timeout=60, check=True)
-    result, out = _seal_windows(lv.tmp / "h2", check + "'not reached'\n")
-    assert result.returncode != 0 and "not reached" not in out, out
-    assert "lab-values.ps1 -Check refused" in out, out
     (lv.dir / "lab-values.ps1").unlink()
     result, out = _seal_windows(lv.tmp / "h3", check + "'not reached'\n")
     assert result.returncode != 0 and "not reached" not in out, out
+    assert "lab-values.ps1: missing" in out, out
+
+
+def test_receivers_are_ascii():
+    # The build streams each receiver through stdin into a script file, and
+    # Windows reads stdin in its OEM code page: ASCII arrives unchanged.
+    for name in ("lab-values", "lab-values.ps1"):
+        (IMAGE_BUILD / "guest" / name).read_bytes().decode("ascii")
+
+
+@requires_ntfs_acl
+def test_windows_install_command_installs_from_stdin(lab_values):
+    # The command build_image.sh runs on a Windows build VM, here with a test
+    # directory for C:\ProgramData and this user for Administrators: it reads
+    # the receiver from stdin into a new directory only SYSTEM and
+    # Administrators can open, installs it, and removes that directory.
+    lv = lab_values
+    text = (IMAGE_BUILD / "build_image.sh").read_text()
+    command = re.search(r"LAB_VALUES_INSTALL_WINDOWS=\"\$\(cat <<'EOF'\n(.*)\nEOF\n\)\"", text).group(1)
+    assert '"' not in command
+    stage = lv.tmp / "stage"
+    stage.mkdir()
+    command = (command.replace("$env:ProgramData", f"'{stage}'").replace(";;;BA)", f";;;{lv.me})")
+               .replace("-Install;", f"-Install -Directory '{lv.dir}' -AdminSid '{lv.me}';"))
+    (lv.dir / "lab-values.ps1").write_text("# replaced by the install\n")
+    _set_sddl(lv, lv.dir / "lab-values.ps1", "D:P(A;;FA;;;SY)(A;;FA;;;ME)")
+    result = subprocess.run(_powershell() + ["-Command", command], input=LAB_VALUES_PS1.read_bytes(),
+                            capture_output=True, timeout=120)
+    assert result.returncode == 0, result
+    assert (lv.dir / "lab-values.ps1").read_bytes() == LAB_VALUES_PS1.read_bytes()
+    assert list(stage.iterdir()) == []
+    assert _receive(lv, b"", None, "-Check").returncode == 0
 
 
 def test_seal_windows_removes_values_always_and_checks_only_with_lab_values():

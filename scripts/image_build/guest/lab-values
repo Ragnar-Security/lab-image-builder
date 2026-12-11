@@ -37,7 +37,9 @@ fi
 set -u
 set -o pipefail
 umask 077
-LC_ALL=C
+# stat's type names ("directory", "regular file") are compared as English
+# text, so no inherited locale may translate them.
+export LC_ALL=C
 
 R="${LAB_VALUES_ROOT:-}"
 export PATH="${R:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -264,6 +266,17 @@ remove_tmp() {
     fi
 }
 
+# deployment.json is a regular file, root's, mode 0600, holding exactly the
+# document ($1) of $2 bytes. The size catches a NUL byte, at which read
+# would stop.
+delivered() {
+    local now
+    inspect "$FILE" && is_regular && [ "$OWNER" = 0 ] && [ "$MODE" = 600 ] || return 1
+    [ "$(( $(wc -c < "$FILE") ))" -eq "$2" ] || return 1
+    IFS= read -r -d '' now < "$FILE" || true
+    [ "$now" = "$1" ]
+}
+
 receive() {
     local size other doc has_hook=""
     check_paths || exit 66
@@ -279,7 +292,8 @@ receive() {
     trap remove_tmp EXIT
     head -c "$((MAX_BYTES + 1))" > "$TMP" || exit 73
     size="$(wc -c < "$TMP")" || exit 73
-    if [ "$((size))" -lt 1 ] || [ "$((size))" -gt "$MAX_BYTES" ]; then
+    size="$((size))"
+    if [ "$size" -lt 1 ] || [ "$size" -gt "$MAX_BYTES" ]; then
         exit 64
     fi
     # Bytes outside tab, LF, CR and 0x20-0x7f: control characters (JSON
@@ -293,14 +307,18 @@ receive() {
     # input, which is expected.
     IFS= read -r -d '' doc < "$TMP" || true
     valid_document "$doc" || exit 64
-    doc=""
 
     sync -- "$TMP" || exit 73
     mv -T -f -- "$TMP" "$FILE" || exit 73
     TMP=""
+    delivered "$doc" "$size" || exit 73
 
     if [ -n "$has_hook" ]; then
         (cd / && exec "$HOOK" "$FILE") </dev/null >/dev/null 2>&1 || exit 65
+        # The hook runs as root with the file's path. Exit 0 promises that
+        # the delivered document is in place, so a hook that moved, changed
+        # or replaced it failed.
+        delivered "$doc" "$size" || exit 65
     fi
     exit 0
 }

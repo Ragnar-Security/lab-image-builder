@@ -22,12 +22,19 @@ from tests.test_image_build import IMAGE_BUILD, _calls, _seal, _seal_env, _tool
 LAB_VALUES = IMAGE_BUILD / "guest" / "lab-values"
 
 # Every field after the owner comes from the real stat; the owner is 0 unless
-# the path is listed (|-separated) in FAKE_STAT_NOT_ROOT.
+# the path is listed (|-separated) in FAKE_STAT_NOT_ROOT. Unless LC_ALL is C,
+# the type comes back translated, as a German locale prints it: whatever
+# compares stat's type names must set the locale itself.
 FAKE_STAT = (
-    'out="$(PATH=/usr/bin:/bin stat "$@")" || exit\n'
+    'out="$(PATH=/usr/bin:/bin LC_ALL=C stat "$@")" || exit\n'
     'for a in "$@"; do p="$a"; done\n'
     'case "|${FAKE_STAT_NOT_ROOT:-}|" in *"|$p|"*) owner=1000 ;; *) owner=0 ;; esac\n'
-    'printf "%s:%s\\n" "$owner" "${out#*:}"\n'
+    'out="${out#*:}"\n'
+    'if [ "${LC_ALL:-}" != C ]; then\n'
+    '  case "$out" in *directory) out="${out%directory}Verzeichnis" ;; *"regular file") out="${out%regular file}'
+    'regul\\303\\244re Datei" ;; esac\n'
+    'fi\n'
+    'printf "%s:%b\\n" "$owner" "$out"\n'
 )
 LOG_CALL = 'printf "%s %s\\n" "$(basename "$0")" "$*" >> "$CALL_LOG"\n'
 
@@ -67,7 +74,8 @@ def _env(root: Path, **extra) -> dict:
     env.update(PATH=f"{bin_dir}:{os.environ['PATH']}", LAB_VALUES_ROOT=str(root),
                CALL_LOG=str(root.parent / "calls.log"))
     env.update(extra)
-    return env
+    # A value of None removes the variable.
+    return {k: v for k, v in env.items() if v is not None}
 
 
 def run_lab_values(root: Path, *args, stdin: bytes = b"", script: Path = None, **extra):
@@ -106,7 +114,7 @@ HOOK_COPY = '#!/bin/sh\ncp "$1" "$LAB_VALUES_ROOT/hook-saw"\n'
 
 def test_receive_writes_0600_and_runs_hook_silently(tmp_path):
     root = make_root(tmp_path, hook='#!/bin/sh\ncp "$1" "$LAB_VALUES_ROOT/hook-saw"\n'
-                                  'echo LEAK; echo LEAK >&2; ls /nonexistent\n')
+                                  'echo LEAK; echo LEAK >&2; ls /nonexistent\nexit 0\n')
     r = run_lab_values(root, "receive", stdin=DOC)
     assert r.returncode == 0
     assert_silent(r)
@@ -336,6 +344,30 @@ def test_receive_hook_failure_exits_65(tmp_path, hook):
     assert target(root).read_bytes() == DOC
 
 
+@pytest.mark.parametrize("hook", [
+    '#!/bin/sh\nrm -f "$1"\n',
+    '#!/bin/sh\nmv "$1" "$1.moved"\n',
+    '#!/bin/sh\nprintf x >> "$1"\n',
+    '#!/bin/sh\nchmod 0644 "$1"\n',
+    '#!/bin/sh\nrm -f "$1"; ln -s /etc/hostname "$1"\n',
+], ids=["removed", "moved", "changed", "chmod-0644", "symlink"])
+def test_receive_hook_that_disturbs_the_file_exits_65(tmp_path, hook):
+    # Exit 0 means the delivered document is in place, after the hook too.
+    root = make_root(tmp_path, hook=hook)
+    r = run_lab_values(root, "receive", stdin=DOC)
+    assert r.returncode == 65
+    assert_silent(r)
+
+
+def test_receive_reads_stat_in_the_c_locale(tmp_path):
+    # A guest whose locale translates stat's type names (LANG set, LC_ALL
+    # not) still delivers.
+    root = make_root(tmp_path)
+    r = run_lab_values(root, "receive", stdin=DOC, LANG="de_DE.UTF-8", LC_ALL=None)
+    assert r.returncode == 0
+    assert target(root).read_bytes() == DOC
+
+
 # --- install ----------------------------------------------------------------------
 
 def test_install_creates_the_receiver_and_its_directory(tmp_path):
@@ -415,6 +447,15 @@ def _sealed_values_env(tmp_path: Path, **values):
     return env, root
 
 
+# Stands in for the receiver where the seal must refuse to run it.
+MARKER_RECEIVER = '#!/bin/sh\ntouch "$LAB_VALUES_ROOT/receiver-ran"\nexit 0\n'
+
+
+def _seal_lab_values(env: dict):
+    return subprocess.run(["bash", str(IMAGE_BUILD / "seal_linux.sh"), "no", "lab-values"], env=env,
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+
 def test_seal_linux_removes_values_file_and_checks_modes(tmp_path):
     # Without lab-values: the file and its temporaries go, nothing is checked.
     env, root = _sealed_values_env(tmp_path / "plain")
@@ -425,17 +466,21 @@ def test_seal_linux_removes_values_file_and_checks_modes(tmp_path):
 
     # With lab-values: the same, and the installation is checked.
     env, root = _sealed_values_env(tmp_path / "checked")
-    result = subprocess.run(["bash", str(IMAGE_BUILD / "seal_linux.sh"), "no", "lab-values"], env=env,
-                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    result = _seal_lab_values(env)
     assert result.returncode == 0, result.stderr
     assert sorted(p.name for p in values_dir(root).iterdir()) == ["on-values"]
 
 
-@pytest.mark.parametrize("setup", ["receiver_missing", "receiver_mode_0775", "receiver_mode_0700", "dir_mode_0755",
-                                   "dir_symlink", "hook_world_writable", "hook_not_root", "hook_not_executable"])
+@pytest.mark.parametrize("setup", [
+    "receiver_missing", "receiver_mode_0775", "receiver_mode_0700", "receiver_not_root", "receiver_symlink",
+    "sbin_world_writable", "usr_local_symlink", "usr_group_writable", "etc_group_writable", "root_not_root",
+    "dir_mode_0755", "dir_symlink", "hook_world_writable", "hook_not_root", "hook_not_executable", "hook_symlink"])
 def test_seal_linux_lab_values_fails_on_a_bad_installation(tmp_path, setup):
+    # The seal checks every path itself and never runs a receiver it has not
+    # proven only root can change: here the receiver only leaves a marker.
     env, root = _sealed_values_env(tmp_path)
     receiver = root / "usr/local/sbin/lab-values"
+    receiver.write_text(MARKER_RECEIVER)
     hook = values_dir(root) / "on-values"
     if setup == "receiver_missing":
         receiver.unlink()
@@ -443,6 +488,24 @@ def test_seal_linux_lab_values_fails_on_a_bad_installation(tmp_path, setup):
         receiver.chmod(0o775)
     elif setup == "receiver_mode_0700":
         receiver.chmod(0o700)
+    elif setup == "receiver_not_root":
+        env["FAKE_STAT_NOT_ROOT"] = str(receiver)
+    elif setup == "receiver_symlink":
+        real = root / "real-receiver"
+        receiver.rename(real)
+        receiver.symlink_to(real)
+    elif setup == "sbin_world_writable":
+        receiver.parent.chmod(0o777)
+    elif setup == "usr_local_symlink":
+        real = root / "local-elsewhere"
+        (root / "usr/local").rename(real)
+        (root / "usr/local").symlink_to(real)
+    elif setup == "usr_group_writable":
+        (root / "usr").chmod(0o775)
+    elif setup == "etc_group_writable":
+        (root / "etc").chmod(0o775)
+    elif setup == "root_not_root":
+        env["FAKE_STAT_NOT_ROOT"] = str(root)
     elif setup == "dir_mode_0755":
         values_dir(root).chmod(0o755)
     elif setup == "dir_symlink":
@@ -455,11 +518,53 @@ def test_seal_linux_lab_values_fails_on_a_bad_installation(tmp_path, setup):
         env["FAKE_STAT_NOT_ROOT"] = str(hook)
     elif setup == "hook_not_executable":
         hook.chmod(0o644)
-    result = subprocess.run(["bash", str(IMAGE_BUILD / "seal_linux.sh"), "no", "lab-values"], env=env,
-                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    elif setup == "hook_symlink":
+        real = root / "real-hook"
+        hook.rename(real)
+        hook.symlink_to(real)
+    result = _seal_lab_values(env)
     assert result.returncode == 1, (setup, result.stderr)
-    assert "lab-values" in result.stderr, result.stderr
     assert "sealed" not in result.stdout
+    assert not (root / "receiver-ran").exists(), setup
+    assert not (Path(env["SEAL_ROOT"]) / "receiver-ran").exists()
+
+
+@pytest.mark.parametrize("setup", ["dir_symlink", "etc_symlink", "etc_group_writable", "dir_world_writable"])
+def test_seal_linux_removes_nothing_through_an_unsafe_directory(tmp_path, setup):
+    # With or without LAB_VALUES: a values directory reached through a
+    # symlink, or one someone else can change, stops the seal before it
+    # removes anything.
+    env, root = _sealed_values_env(tmp_path)
+    if setup == "dir_symlink":
+        real = tmp_path / "outside"
+        values_dir(root).rename(real)
+        values_dir(root).symlink_to(real)
+        kept = real / "deployment.json"
+    elif setup == "etc_symlink":
+        real = tmp_path / "outside-etc"
+        (root / "etc").rename(real)
+        (root / "etc").symlink_to(real)
+        kept = real / "lab-playground/deployment.json"
+    else:
+        (root / "etc" if setup == "etc_group_writable" else values_dir(root)).chmod(
+            0o775 if setup == "etc_group_writable" else 0o777)
+        kept = target(root)
+    result = _seal(tmp_path, env, "no")
+    assert result.returncode == 1, (setup, result.stderr)
+    assert "nothing is removed through it" in result.stderr, result.stderr
+    assert kept.read_bytes() == DOC
+
+
+def test_seal_linux_removes_a_symlink_named_like_the_file_but_not_its_target(tmp_path):
+    env, root = _sealed_values_env(tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(DOC)
+    target(root).unlink()
+    target(root).symlink_to(outside)
+    result = _seal(tmp_path, env, "no")
+    assert result.returncode == 0, result.stderr
+    assert not target(root).is_symlink() and not target(root).exists()
+    assert outside.read_bytes() == DOC
 
 
 def test_seal_linux_fails_if_values_file_survives(tmp_path):
@@ -471,6 +576,8 @@ def test_seal_linux_fails_if_values_file_survives(tmp_path):
     assert result.returncode == 1
     assert "deployment.json" in result.stderr
     assert "sealed" not in result.stdout
+    # Never removed recursively.
+    assert (target(root) / "inner").read_text() == "x"
 
 
 def test_seal_linux_rejects_a_bad_second_argument(tmp_path):

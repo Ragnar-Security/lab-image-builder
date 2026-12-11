@@ -260,18 +260,63 @@ function Register-SshHostKeyFirstBoot {
     Set-Service sshd -StartupType Manual
 }
 
-# Per-deployment values (guest/lab-values.ps1): a values file belongs to one
-# deployment and never ships in an image, nor does a temporary one. Throws
-# if one survives.
+# --- per-deployment values (guest/lab-values.ps1) ---------------------------
+
+# The attributes of a path itself (a link is not followed), or $null when
+# nothing is there.
+function Get-PathAttribute {
+    param([string]$Path)
+    try {
+        [System.IO.File]::GetAttributes($Path)
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        $null
+    }
+}
+
+# A plain directory: present, and neither a file nor a reparse point.
+function Test-PlainDirectory {
+    param([string]$Path)
+    $a = Get-PathAttribute $Path
+    $null -ne $a -and -not ($a -band [System.IO.FileAttributes]::ReparsePoint) -and
+        [bool]($a -band [System.IO.FileAttributes]::Directory)
+}
+
+# The owner and DACL of a path, as SDDL, read through .NET.
+function Get-PathSddl {
+    param([string]$Path)
+    $sections = [System.Security.AccessControl.AccessControlSections]'Owner, Access'
+    if ((Get-PathAttribute $Path) -band [System.IO.FileAttributes]::Directory) {
+        [System.IO.Directory]::GetAccessControl($Path, $sections).GetSecurityDescriptorSddlForm($sections)
+    } else {
+        [System.IO.File]::GetAccessControl($Path, $sections).GetSecurityDescriptorSddlForm($sections)
+    }
+}
+
+# deployment.json or one of its temporary files. NTFS names are
+# case-insensitive, so the match is too.
+function Test-LabValuesFileName {
+    param([string]$Name)
+    [string]::Equals($Name, 'deployment.json', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $Name.StartsWith('.deployment.json.', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# A values file belongs to one deployment and never ships in an image, nor
+# does a temporary one; this runs whether or not the recipe set LAB_VALUES.
+# The directory and its parent must be plain directories, or nothing is
+# removed through them; a directory or reparse point by one of the names is
+# refused, never followed. Throws if anything is refused or survives.
 function Remove-LabValuesFile {
     param([string]$Directory)
-    if (-not (Test-Path -LiteralPath $Directory)) { return }
-    $find = {
-        @(Get-ChildItem -LiteralPath $Directory -Force |
-            Where-Object { $_.Name -ceq 'deployment.json' -or $_.Name.StartsWith('.deployment.json.') })
+    if ($null -eq (Get-PathAttribute $Directory)) { return }
+    foreach ($p in @((Split-Path -Parent $Directory), $Directory)) {
+        if (-not (Test-PlainDirectory $p)) { throw "$p is not a plain directory; nothing is removed through it" }
     }
+    $find = { @(Get-ChildItem -LiteralPath $Directory -Force | Where-Object { Test-LabValuesFileName $_.Name }) }
     foreach ($item in (& $find)) {
-        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+        if ($item.Attributes -band ([System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "$($item.FullName) is not a plain file; it is neither followed nor removed"
+        }
+        Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
     }
     $left = @(& $find)
     if ($left.Count) {
@@ -279,18 +324,73 @@ function Remove-LabValuesFile {
     }
 }
 
-# With -LabValues: the installed receiver's own -Check must pass, so a bad
+# Findings for one path of the installation, the rules lab-values.ps1
+# applies: missing (unless -Optional), a reparse point, the wrong kind, an
+# untrusted owner, no DACL, an unprotected DACL (with -RequireProtected), any
+# ACE for another SID, a deny ACE, or no ACE giving SYSTEM full control.
+function Get-LabValuesEntryFinding {
+    param([string]$Path, [switch]$IsDirectory, [switch]$Optional, [switch]$RequireProtected, [string[]]$Trusted)
+    $a = Get-PathAttribute $Path
+    if ($null -eq $a) {
+        if (-not $Optional) { "${Path}: missing" }
+        return
+    }
+    if ($a -band [System.IO.FileAttributes]::ReparsePoint) { "${Path}: a reparse point"; return }
+    if ([bool]($a -band [System.IO.FileAttributes]::Directory) -ne [bool]$IsDirectory) { "${Path}: the wrong kind of entry"; return }
+    $sd = New-Object System.Security.AccessControl.RawSecurityDescriptor (Get-PathSddl $Path)
+    if ($null -eq $sd.Owner -or $Trusted -notcontains $sd.Owner.Value) { "${Path}: owner $($sd.Owner.Value)" }
+    if ($null -eq $sd.DiscretionaryAcl) { "${Path}: no DACL"; return }
+    if ($RequireProtected -and -not ($sd.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)) {
+        "${Path}: DACL not protected"
+    }
+    $systemFull = $false
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        if ($ace -isnot [System.Security.AccessControl.KnownAce]) { "${Path}: unreadable ACE $($ace.AceType)"; continue }
+        $sid = $ace.SecurityIdentifier.Value
+        if ($Trusted -notcontains $sid) {
+            "${Path}: ACE for $sid"
+        } elseif ($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) {
+            "${Path}: deny ACE for $sid"
+        } elseif ($sid -eq 'S-1-5-18' -and ($ace.AccessMask -band 0x1f01ff) -eq 0x1f01ff -and
+                -not ([int]$ace.AceFlags -band [int][System.Security.AccessControl.AceFlags]::InheritOnly)) {
+            $systemFull = $true
+        }
+    }
+    if (-not $systemFull) { "${Path}: SYSTEM lacks full control" }
+}
+
+# Findings for the whole installation, from the parent down; the first
+# unsafe directory stops the walk, so nothing below it is read.
+function Get-LabValuesInstallFinding {
+    param([string]$Directory, [string[]]$Trusted)
+    $parent = Split-Path -Parent $Directory
+    if (-not (Test-PlainDirectory $parent)) { "${parent}: not a plain directory"; return }
+    $findings = @(Get-NonAdminWriteAccess -Sddl (Get-PathSddl $parent) -Label "$parent (parent)" -Mask $ParentMask -EffectiveOnly -Trusted $Trusted)
+    if (-not $findings.Count) {
+        $findings = @(Get-LabValuesEntryFinding -Path $Directory -IsDirectory -RequireProtected -Trusted $Trusted)
+    }
+    if ($findings.Count) { $findings; return }
+    Get-LabValuesEntryFinding -Path (Join-Path $Directory 'lab-values.ps1') -RequireProtected -Trusted $Trusted
+    Get-LabValuesEntryFinding -Path (Join-Path $Directory 'on-values.ps1') -Optional -Trusted $Trusted
+}
+
+# With -LabValues: the installation must be one only SYSTEM and
+# Administrators ($AdminSid; the tests pass their own SID) can change, and
+# that SYSTEM can use. This seal checks that itself before it runs anything
+# from the image; only then does it run the receiver's own -Check, so a bad
 # installation stops this build instead of every deployment of the image.
-# -Arguments go to the receiver as well (the tests pass their -AdminSid).
 function Assert-LabValuesInstall {
-    param([string]$Directory, [string[]]$Arguments = @())
+    param([string]$Directory, [string]$AdminSid = 'S-1-5-32-544')
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', $AdminSid)
+    $findings = @(Get-LabValuesInstallFinding -Directory $Directory -Trusted $trusted)
+    if ($findings.Count) {
+        throw "lab-values: not installed as the receiver requires, so it was not run: $($findings -join '; ')"
+    }
     $receiver = Join-Path $Directory 'lab-values.ps1'
-    if (-not (Test-Path -LiteralPath $receiver -PathType Leaf)) { throw "lab-values: $receiver is missing" }
     $powershell = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-    & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $receiver -Check -Directory $Directory @Arguments
+    & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $receiver -Check -Directory $Directory -AdminSid $AdminSid
     if ($LASTEXITCODE -ne 0) {
-        throw ("lab-values.ps1 -Check refused the installation in $Directory (exit $LASTEXITCODE): the directory, " +
-            'lab-values.ps1 and on-values.ps1 must be owned by SYSTEM or Administrators, with no ACE for anyone else')
+        throw "lab-values.ps1 -Check refused the installation in $Directory (exit $LASTEXITCODE)"
     }
 }
 

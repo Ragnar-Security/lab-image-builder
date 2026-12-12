@@ -545,6 +545,20 @@ def _image_name(tmp_path: Path) -> str:
     return _build_log(tmp_path).read_text().splitlines()[1].split("\t")[3]
 
 
+def test_azure_entry_uses_image_key(tmp_path):
+    env, recipe = _azure_env(tmp_path)
+    pending = tmp_path / "catalog-pending"
+    pending.mkdir()
+
+    result = _build(env, "--catalog-dir", pending, recipe, "azure")
+
+    assert result.returncode == 0, result.stderr
+    image_id = _version_id("example-lab-linux", _version_of(_image_name(tmp_path)))
+    assert json.loads((pending / "example-lab-linux.json").read_text()) == {
+        "images": {"example-lab-linux": {"azure": {"image": image_id}}},
+    }
+
+
 def _text(tmp_path: Path, suffix: str) -> str:
     path = tmp_path / f"calls.log.{suffix}"
     return path.read_text() if path.exists() else ""

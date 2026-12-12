@@ -2,9 +2,11 @@
 and seals it before the image is saved. A sealed image must carry none of the
 payload, no usable build key, and no identity shared with the build VM."""
 
+import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import tarfile
@@ -456,6 +458,152 @@ def _build(env: dict, *args):
 
 def _build_log(tmp_path: Path) -> Path:
     return tmp_path / "course" / "coursework" / "deploy" / "image-build" / "BUILD-LOG.tsv"
+
+
+# Use the existing fake cloud for the core lifecycle. Backend-specific
+# identity tests use the actual Proxmox and Azure backend scripts.
+def _catalog_build(tmp_path: Path):
+    env, recipe = _build_env(tmp_path, IMAGE_PREFIX="example-lab")
+    backend_dir = tmp_path / "backends"
+    backend_dir.mkdir()
+    backend = backend_dir / "aws.sh"
+    shutil.copyfile(FAKE_BACKENDS / "fake.sh", backend)
+    env["IMAGE_BUILD_BACKENDS_DIR"] = str(backend_dir)
+    pending = tmp_path / "catalog pending" / "catalog-pending"
+    pending.mkdir(parents=True)
+    return env, recipe, pending, backend
+
+
+@pytest.mark.parametrize("invalid", ["missing", "file", "live", "live-alias", "no-python",
+                                     "foreign-entry"])
+def test_catalog_dir_validated_before_vm_start(tmp_path, invalid):
+    env, recipe, pending, _ = _catalog_build(tmp_path)
+    directory = pending
+    if invalid == "foreign-entry":
+        (pending / "example-lab.json").write_text('{"not": "an images entry"}\n')
+    elif invalid == "missing":
+        directory = pending / "missing"
+    elif invalid == "file":
+        directory = pending / "not-a-directory"
+        directory.touch()
+    elif invalid in ("live", "live-alias"):
+        directory = tmp_path / "catalog" / "images.d"
+        directory.mkdir(parents=True)
+        if invalid == "live-alias":
+            alias = pending / "alias"
+            alias.symlink_to(directory, target_is_directory=True)
+            directory = alias
+    else:
+        path = tmp_path / "no-python"
+        path.mkdir()
+        for command in ("bash", "cat", "dirname", "pgrep"):
+            (path / command).symlink_to(shutil.which(command))
+        env["PATH"] = str(path)
+
+    result = _build(env, "--catalog-dir", directory, recipe, "aws")
+
+    assert result.returncode == 2, result.stderr
+    expected = {
+        "missing": "existing directory",
+        "file": "existing directory",
+        "live": "live images.d",
+        "live-alias": "live images.d",
+        "no-python": "requires python3",
+        "foreign-entry": "is not a pending image entry",
+    }
+    assert expected[invalid] in result.stderr
+    assert "backend_start" not in _calls(tmp_path)
+
+
+def test_entry_written_after_build_log_before_destroy(tmp_path):
+    env, recipe, pending, backend = _catalog_build(tmp_path)
+    env.update(EXPECTED_BUILD_LOG=str(_build_log(tmp_path)),
+               EXPECTED_ENTRY=str(pending / "example-lab.json"))
+    # Observe both files at the actual destroy boundary. The writer still
+    # calls real Python and operates on a real pending directory.
+    _append(backend, """
+backend_destroy() {
+  [ -n "$BUILD_VM_ID" ] || return 0
+  test -s "$EXPECTED_BUILD_LOG"
+  test -s "$EXPECTED_ENTRY"
+  mutate fake-cloud destroy "$BUILD_VM_ID"
+}
+""")
+    # Also observe the log at the actual writer boundary, not just at destroy.
+    python = shlex.quote(shutil.which("python3"))
+    _tool(tmp_path / "bin", "python3", f'''
+case "$1" in
+  */images_entry.py) [ "$2" = --check ] || test -s "$EXPECTED_BUILD_LOG" || exit 42 ;;
+esac
+exec {python} "$@"
+''')
+
+    result = _build(env, "--catalog-dir", pending, recipe, "aws")
+
+    assert result.returncode == 0, result.stderr
+    assert "fake-cloud destroy" in _calls(tmp_path)
+    image_id = _build_log(tmp_path).read_text().splitlines()[-1].split("\t")[2]
+    assert json.loads((pending / "example-lab.json").read_text()) == {
+        "images": {"example-lab": {"aws": {"image_id": image_id}}},
+    }
+
+
+def test_post_save_write_failure_names_image_id_and_rerun_command(tmp_path):
+    env, recipe, pending, _ = _catalog_build(tmp_path)
+    entry = pending / "example-lab.json"
+    foreign = '{"deployment_groups": []}'
+    # A foreign file present at the start is refused before any VM starts, so
+    # it appears only after the save, just before the write (once).
+    marker = tmp_path / "foreign-written"
+    python = shlex.quote(shutil.which("python3"))
+    _tool(tmp_path / "bin", "python3", f'''
+case "$1" in
+  */images_entry.py)
+    if [ "$2" != --check ] && [ ! -e {shlex.quote(str(marker))} ]; then
+      : > {shlex.quote(str(marker))}
+      printf '%s' {shlex.quote(foreign)} > {shlex.quote(str(entry))}
+    fi ;;
+esac
+exec {python} "$@"
+''')
+
+    result = _build(env, "--catalog-dir", pending, recipe, "aws")
+
+    assert result.returncode == 1, result.stderr
+    assert entry.read_text() == foreign
+    image_id = _build_log(tmp_path).read_text().splitlines()[-1].split("\t")[2]
+    assert image_id.startswith("img-example-lab-") and image_id in result.stderr
+    assert result.stdout == f"fake: {{image: {image_id}, disk_gb: 20}}\n"
+    assert _calls(tmp_path).count("fake-cloud destroy ") == 1
+    command = re.search(r"^.*[Rr]erun: (.+)$", result.stderr, re.MULTILINE)
+    assert command, result.stderr
+    entry.unlink()  # The operator moves the foreign file aside before retrying.
+    subprocess.run(shlex.split(command.group(1)), env=env, check=True, timeout=5)
+    assert json.loads(entry.read_text()) == {
+        "images": {"example-lab": {"aws": {"image_id": image_id}}},
+    }
+    assert _calls(tmp_path).count("backend_save ") == 1
+
+
+def test_dry_run_and_failed_build_write_nothing(tmp_path):
+    env, recipe, pending, _ = _catalog_build(tmp_path)
+    result = _build(env, "--dry-run", "--catalog-dir", pending, recipe, "aws")
+
+    assert result.returncode == 0, result.stderr
+    assert list(pending.iterdir()) == []
+    prefix = f"DRY-RUN: pending catalog entry {pending / 'example-lab.json'}: "
+    preview = [line[len(prefix):] for line in result.stderr.splitlines() if line.startswith(prefix)]
+    assert len(preview) == 1, result.stderr
+    snippet = re.fullmatch(r"fake: \{image: ([^,]+), disk_gb: 20\}\n", result.stdout)
+    assert snippet, result.stdout
+    assert json.loads(preview[0]) == {
+        "images": {"example-lab": {"aws": {"image_id": snippet.group(1)}}},
+    }
+
+    result = _build({**env, "FAKE_FAIL": "backend_save"}, "--catalog-dir", pending, recipe, "aws")
+    assert result.returncode == 1, result.stderr
+    assert "failed during save image" in result.stderr.lower()
+    assert list(pending.iterdir()) == []
 
 
 def _events(calls: str, setup: str, verify: str, seal: str) -> list:

@@ -319,6 +319,35 @@ def _yaml(result) -> str:
     return result.stdout.rstrip("\n").splitlines()[-1]
 
 
+def test_proxmox_entry_has_build_and_replica_vmid_and_name_from_image_id(tmp_path):
+    guests = _cluster(**{"8000": _guest("pve", "taken"), "8501": _guest("pve2", "taken")})
+    env, recipe = _pve_env(tmp_path, guests)
+    pending = tmp_path / "catalog-pending"
+    pending.mkdir()
+
+    result = _build(env, "--catalog-dir", pending, recipe, "proxmox")
+
+    assert result.returncode == 0, result.stderr
+    guests = _state(tmp_path)
+    actual = json.loads((pending / "example-lab-linux.json").read_text())
+    assert actual == {"images": {"example-lab-linux": {"proxmox": {
+        "pve": {"vmid": 8002, "name": guests["8002"]["name"]},
+        "pve2": {"vmid": 8502, "name": guests["8502"]["name"]},
+    }}}}
+    assert guests["8002"]["template"] == guests["8502"]["template"] == 1
+
+
+def test_v1_snippet_still_printed(tmp_path):
+    env, recipe = _pve_env(tmp_path, _cluster())
+    pending = tmp_path / "catalog-pending"
+    pending.mkdir()
+
+    result = _build(env, "--catalog-dir", pending, recipe, "proxmox")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "template_locations: {pve: 8000, pve2: 8500}\n"
+
+
 def _clones(tmp_path: Path) -> list:
     return [c for c in _pve_cmds(tmp_path) if c.startswith("qm clone ")]
 

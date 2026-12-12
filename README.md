@@ -13,7 +13,8 @@ image, destroys the build VM and prints the `templates.yaml` lines for the
 new image. Only a build that passed verify and seal is saved.
 
 The full runbook (config keys, recipe keys, the backend contract, tags,
-reaping, building the Proxmox base templates) is
+reaping, building the Proxmox base templates for Ubuntu, Rocky Linux and
+Windows Server) is
 [`scripts/image_build/README.md`](scripts/image_build/README.md).
 
 ## Recipes live in the repos that use them
@@ -27,9 +28,10 @@ committed before it is built.
 
 ## Quick start
 
-Requirements on the machine that runs a build: bash, git, tar, OpenSSH, and
-`python3` for the Proxmox backend, the AWS CLI v2 for AWS, `gcloud` for GCP,
-`az` for Azure.
+Requirements on the machine that runs a build: bash, git, tar, OpenSSH,
+`pgrep` (procps; a build or `--reap` refuses to start without it, a dry run
+does not need it), and, per backend, `python3` for Proxmox, the AWS CLI v2
+for AWS, `gcloud` for GCP, `az` for Azure.
 
 ```bash
 cp scripts/image_build/config.env.example scripts/image_build/config.env
@@ -46,6 +48,34 @@ scripts/image_build/build_image.sh --reap aws
 ```
 
 The backend is `proxmox`, `aws`, `gcp` or `azure`.
+
+## What each backend needs first
+
+The builder creates and deletes only its own build VMs (and, on Azure, the
+per-build resource groups it names `ib-...`) and writes the image. The
+surrounding infrastructure is yours, created once and named in `config.env`
+(`config.env.example` lists every key):
+
+| Backend | Needs before the first build | Base |
+|---|---|---|
+| Proxmox | SSH as root to the build node (`PVE_HOST`) and the replica node, a storage on each, a build bridge and VLAN with DHCP and internet, and a base template that meets the contract in the runbook | `BASE_PROXMOX`, a template name glob; `proxmox_base_ubuntu.sh` (`--release 2004`, `2204` or `2404`), `proxmox_base_rocky.sh` (Rocky Linux 9) and `proxmox_base_windows.sh` (`--os ws2022`, `ws2019` or `ws2016`) build such bases |
+| AWS | A build VPC with a public subnet and a security group that admits SSH from the build host only (`AWS_BUILD_REGION`, `AWS_BUILD_SUBNET_ID`, `AWS_BUILD_SG_ID`) | `BASE_AWS`, `<owner>:<AMI name glob>` |
+| GCP | A build project, zone and subnet in a network separate from the lab network (`GCP_BUILD_PROJECT`, `GCP_BUILD_ZONE`, `GCP_BUILD_SUBNET`). The build instance gets an ephemeral external IP (the build fails without one) and the builder creates no firewall rule, so the network needs one that allows `tcp/22` from the build host to the instance, and egress for what the recipe installs | `BASE_GCP`, `<image project>/<image family>` |
+| Azure | A subscription (`AZ_SUBSCRIPTION_ID`); a resource group and an Azure Compute Gallery for the images (`AZ_GALLERY_RG`, `AZ_GALLERY`; the builder never creates them); a build VNet and subnet whose NSG admits `tcp/22` from the build host only (`AZ_BUILD_SUBNET_ID`), all in `AZ_BUILD_LOCATION`; role assignments that let the build identity create resource groups and join the subnet (no Azure Policy that demands the `image-build` tag at group creation); enough vCPU quota for `AZURE_VM_SIZE`; `az login` on the build host | `BASE_AZURE`, a marketplace URN or a gallery image-version ID |
+
+On the three clouds the build identity also needs the platform's own
+permissions to create and delete instances and images, and the vCPU quota
+for the recipe's instance size; the builder does not check either. Azure's
+setup steps are spelled out under "Azure" in
+[`scripts/image_build/README.md`](scripts/image_build/README.md).
+
+## Using the output
+
+The lines a build prints are fragments for a machine entry in the
+`templates.yaml` of Ragnar-Lab-Playground. Its portal knows Proxmox, AWS and
+GCP only, so it accepts the Proxmox, AWS and GCP lines; the Azure line
+(`azure: {image, vm_size, disk_gb}`) is not accepted by it (it refuses
+`azure` as an unknown backend).
 
 ## `scripts/sync_template.sh`
 
@@ -65,7 +95,11 @@ python -m pytest
 ```
 
 They need Linux (or another POSIX system) with bash, git, tar, pgrep and
-python3.
+python3. A few tests in `tests/test_image_build_powershell.py` need native
+Windows APIs (SDDL parsing and NTFS ACLs) and are skipped elsewhere; CI runs
+that file on Windows in its own job. The test that checks the pinned
+Win32-OpenSSH download against the published release runs only with
+`IMAGE_BUILD_NETWORK_TESTS=1`.
 
 ## History
 

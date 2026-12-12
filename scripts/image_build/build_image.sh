@@ -738,6 +738,10 @@ cleanup() {
   if [ "$rc" -ne 0 ] && [ "$STEP" != startup ]; then
     if [ "$LOGGED" = 1 ]; then
       cleanup_log "FAILED during $STEP (exit $rc), after image $IMAGE_ID was saved and logged"
+      # An interrupt during the pending write never reached its own rerun hint.
+      if [ "$STEP" = "write pending catalog entry" ] && [ -n "${entry_args+x}" ]; then
+        cleanup_log "Rerun: $(printf '%q ' "${writer[@]}" "${entry_args[@]}")"
+      fi
     else
       cleanup_log "FAILED during $STEP (exit $rc); no image was recorded"
     fi
@@ -942,6 +946,13 @@ if ! [[ "$IMAGE_NAME" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]] || [ "${#IMAGE_NAME}" -
   config_error "image name $IMAGE_NAME must be [a-z0-9-], start with a letter and be at most 63 characters (IMAGE_PREFIX at most 42)"
 fi
 BUILD_LOG="$REPO_ROOT/$BUILD_LOG_REL"
+
+# Find a pending-entry problem now, not after the image is saved.
+if [ -n "$CATALOG_DIR" ] && [ "$DRY_RUN" = 0 ]; then
+  [ -w "$CATALOG_DIR" ] || config_error "--catalog-dir $CATALOG_DIR is not writable"
+  python3 "$SCRIPT_DIR/images_entry.py" --check "$CATALOG_DIR/$IMAGE_PREFIX.json" \
+    || config_error "--catalog-dir: $CATALOG_DIR/$IMAGE_PREFIX.json is not a pending image entry"
+fi
 
 # --- backend and config ------------------------------------------------------------
 

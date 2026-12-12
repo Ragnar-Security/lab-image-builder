@@ -96,5 +96,11 @@ def test_atomic_replace_survives_failure(tmp_path, monkeypatch):
     assert path.read_bytes() == original
     assert set(tmp_path.iterdir()) == {path, tmp_path / f"{NAME}.lock"}
 
+    path.chmod(0o640)
     images_entry.update_entry(path, NAME, "aws", AWS)
     assert json.loads(path.read_text()) == {"images": {NAME: {"aws": AWS, "gcp": GCP}}}
+    # A replaced entry keeps its mode; a new one is readable by the portal.
+    assert path.stat().st_mode & 0o777 == 0o640
+    fresh = tmp_path / "fresh.json"
+    images_entry.update_entry(fresh, NAME, "aws", AWS)
+    assert fresh.stat().st_mode & 0o777 == 0o644

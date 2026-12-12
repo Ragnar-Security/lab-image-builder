@@ -474,11 +474,14 @@ def _catalog_build(tmp_path: Path):
     return env, recipe, pending, backend
 
 
-@pytest.mark.parametrize("invalid", ["missing", "file", "live", "live-alias", "no-python"])
+@pytest.mark.parametrize("invalid", ["missing", "file", "live", "live-alias", "no-python",
+                                     "foreign-entry"])
 def test_catalog_dir_validated_before_vm_start(tmp_path, invalid):
     env, recipe, pending, _ = _catalog_build(tmp_path)
     directory = pending
-    if invalid == "missing":
+    if invalid == "foreign-entry":
+        (pending / "example-lab.json").write_text('{"not": "an images entry"}\n')
+    elif invalid == "missing":
         directory = pending / "missing"
     elif invalid == "file":
         directory = pending / "not-a-directory"
@@ -506,6 +509,7 @@ def test_catalog_dir_validated_before_vm_start(tmp_path, invalid):
         "live": "live images.d",
         "live-alias": "live images.d",
         "no-python": "requires python3",
+        "foreign-entry": "is not a pending image entry",
     }
     assert expected[invalid] in result.stderr
     assert "backend_start" not in _calls(tmp_path)
@@ -529,7 +533,7 @@ backend_destroy() {
     python = shlex.quote(shutil.which("python3"))
     _tool(tmp_path / "bin", "python3", f'''
 case "$1" in
-  */images_entry.py) test -s "$EXPECTED_BUILD_LOG" || exit 42 ;;
+  */images_entry.py) [ "$2" = --check ] || test -s "$EXPECTED_BUILD_LOG" || exit 42 ;;
 esac
 exec {python} "$@"
 ''')
@@ -548,7 +552,20 @@ def test_post_save_write_failure_names_image_id_and_rerun_command(tmp_path):
     env, recipe, pending, _ = _catalog_build(tmp_path)
     entry = pending / "example-lab.json"
     foreign = '{"deployment_groups": []}'
-    entry.write_text(foreign)
+    # A foreign file present at the start is refused before any VM starts, so
+    # it appears only after the save, just before the write (once).
+    marker = tmp_path / "foreign-written"
+    python = shlex.quote(shutil.which("python3"))
+    _tool(tmp_path / "bin", "python3", f'''
+case "$1" in
+  */images_entry.py)
+    if [ "$2" != --check ] && [ ! -e {shlex.quote(str(marker))} ]; then
+      : > {shlex.quote(str(marker))}
+      printf '%s' {shlex.quote(foreign)} > {shlex.quote(str(entry))}
+    fi ;;
+esac
+exec {python} "$@"
+''')
 
     result = _build(env, "--catalog-dir", pending, recipe, "aws")
 

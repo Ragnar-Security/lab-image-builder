@@ -67,12 +67,22 @@ def _read_images(path):
 
 
 def _replace(path, document):
+    # Keep an existing file's mode; a new file is readable by the portal's
+    # user, which runs the promotion (mkstemp alone would leave it 0600).
+    try:
+        mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
     fd, filename = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     temp = Path(filename)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             json.dump(document, output, indent=2)
             output.write("\n")
+            # On disk before the rename, so a crash never leaves an empty entry.
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temp, mode)
         os.replace(temp, path)
     except BaseException:
         temp.unlink(missing_ok=True)
@@ -117,6 +127,19 @@ def _location(backend, image_id, image_name):
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # `--check PATH` reads an existing entry the way a write would and writes
+    # nothing, so a build can find a bad pending file before it starts a VM.
+    if argv[:1] == ["--check"]:
+        if len(argv) != 2:
+            print("usage: images_entry.py --check PATH", file=sys.stderr)
+            return 2
+        try:
+            _read_images(Path(argv[1]))
+        except (OSError, ValueError) as exc:
+            print(f"images_entry.py: {exc}", file=sys.stderr)
+            return 1
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("path", type=Path)

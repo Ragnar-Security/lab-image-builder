@@ -148,7 +148,10 @@ python -m app.catalog promote /path/to/catalog.next catalog-pending/example-lab.
 ```
 
 Only the portal's promotion command validates and writes the live catalog
-fragment. The builder never promotes it.
+fragment. The builder never promotes it. Promotion replaces the whole live
+`images.d/<name>.yaml` with the pending file, so keep one pending directory
+per image and let every backend's build write into it: a backend that is
+only in the live file is lost when the pending file is promoted.
 
 ## Config keys
 

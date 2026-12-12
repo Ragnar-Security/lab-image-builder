@@ -13,7 +13,8 @@ image, destroys the build VM and prints the `templates.yaml` lines for the
 new image. Only a build that passed verify and seal is saved.
 
 The full runbook (config keys, recipe keys, the backend contract, tags,
-reaping, building the Proxmox base templates) is
+reaping, building the Proxmox base templates for Ubuntu, Rocky Linux and
+Windows Server) is
 [`scripts/image_build/README.md`](scripts/image_build/README.md).
 
 ## Recipes live in the repos that use them
@@ -27,9 +28,10 @@ committed before it is built.
 
 ## Quick start
 
-Requirements on the machine that runs a build: bash, git, tar, OpenSSH, and
-`python3` for the Proxmox backend, the AWS CLI v2 for AWS, `gcloud` for GCP,
-`az` for Azure.
+Requirements on the machine that runs a build: bash, git, tar, OpenSSH,
+`pgrep` (procps; a build or `--reap` refuses to start without it, a dry run
+does not need it), and, per backend, `python3` for Proxmox, the AWS CLI v2
+for AWS, `gcloud` for GCP, `az` for Azure.
 
 ```bash
 cp scripts/image_build/config.env.example scripts/image_build/config.env
@@ -47,66 +49,33 @@ scripts/image_build/build_image.sh --reap aws
 
 The backend is `proxmox`, `aws`, `gcp` or `azure`.
 
-## Per-deployment values
+## What each backend needs first
 
-A recipe that sets `LAB_VALUES=yes` (the default is `no`) gets a small
-receiver installed right after its payload upload and before its setup runs.
-The receiver travels as the input of the one SSH command that installs it,
-never through a file at a known path. A lab portal then hands each
-deployment of the image its own values (flags, passwords, tokens) after the
-VM starts, through the QEMU guest agent's `exec` with the values as its
-input. The image needs the guest agent running with `guest-exec` allowed,
-as the Proxmox bases have it.
+The builder creates and deletes only its own build VMs (and, on Azure, the
+per-build resource groups it names `ib-...`) and writes the image. The
+surrounding infrastructure is yours, created once and named in `config.env`
+(`config.env.example` lists every key):
 
-| | Linux | Windows |
+| Backend | Needs before the first build | Base |
 |---|---|---|
-| Receiver | `/usr/local/sbin/lab-values`, root, 0755 | `C:\ProgramData\LabPlayground\lab-values.ps1`, protected DACL: SYSTEM and Administrators full control |
-| Directory | `/etc/lab-playground/`, root, 0700 | `C:\ProgramData\LabPlayground\`, owner Administrators, protected DACL: SYSTEM and Administrators full control, inherited by what it holds |
-| Values file | `deployment.json`, root, 0600 | `deployment.json`, SYSTEM and Administrators only, UTF-8 without BOM |
-| Hook (optional) | `on-values`: executable, root's, not group- or world-writable | `on-values.ps1`: no ACE for anyone but SYSTEM and Administrators |
-| Command | `/usr/local/sbin/lab-values receive`, as root | `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\LabPlayground\lab-values.ps1 -Receive`, as SYSTEM |
+| Proxmox | SSH as root to the build node (`PVE_HOST`) and the replica node, a storage on each, a build bridge and VLAN with DHCP and internet, and a base template that meets the contract in the runbook | `BASE_PROXMOX`, a template name glob; `proxmox_base_ubuntu.sh` (`--release 2004`, `2204` or `2404`), `proxmox_base_rocky.sh` (Rocky Linux 9) and `proxmox_base_windows.sh` (`--os ws2022`, `ws2019` or `ws2016`) build such bases |
+| AWS | A build VPC with a public subnet and a security group that admits SSH from the build host only (`AWS_BUILD_REGION`, `AWS_BUILD_SUBNET_ID`, `AWS_BUILD_SG_ID`) | `BASE_AWS`, `<owner>:<AMI name glob>` |
+| GCP | A build project, zone and subnet in a network separate from the lab network (`GCP_BUILD_PROJECT`, `GCP_BUILD_ZONE`, `GCP_BUILD_SUBNET`). The build instance gets an ephemeral external IP (the build fails without one) and the builder creates no firewall rule, so the network needs one that allows `tcp/22` from the build host to the instance, and egress for what the recipe installs | `BASE_GCP`, `<image project>/<image family>` |
+| Azure | A subscription (`AZ_SUBSCRIPTION_ID`); a resource group and an Azure Compute Gallery for the images (`AZ_GALLERY_RG`, `AZ_GALLERY`; the builder never creates them); a build VNet and subnet whose NSG admits `tcp/22` from the build host only (`AZ_BUILD_SUBNET_ID`), all in `AZ_BUILD_LOCATION`; role assignments that let the build identity create resource groups and join the subnet (no Azure Policy that demands the `image-build` tag at group creation); enough vCPU quota for `AZURE_VM_SIZE`; `az login` on the build host | `BASE_AZURE`, a marketplace URN or a gallery image-version ID |
 
-The input is one JSON document on stdin, accepted in this profile only:
+On the three clouds the build identity also needs the platform's own
+permissions to create and delete instances and images, and the vCPU quota
+for the recipe's instance size; the builder does not check either. Azure's
+setup steps are spelled out under "Azure" in
+[`scripts/image_build/README.md`](scripts/image_build/README.md).
 
-- 1-4096 bytes of ASCII with no control characters but tab, LF, CR and DEL
-  (anything else as a `\u` escape);
-- strict JSON (RFC 8259), one top-level object, nested at most 64 levels
-  deep (the top-level object counts as one);
-- each top-level key written without escapes and only once;
-- `"schema": 1` (the number), a string `deployment_id` and an object
-  `values`; other members are kept.
+## Using the output
 
-The file holds exactly those bytes. The receiver prints nothing on any path,
-and exits 0 only after it has read its input to the end, checked it, put the
-file in place in one step (a failed replace leaves the previous file), run
-the hook, if there is one, to success, and found the file still in place
-with the same bytes and protection. The hook gets the file's path as its
-only argument, and its output is discarded. A setup installs it next to the
-receiver. On Windows the hook runs with `$ErrorActionPreference = 'Stop'`:
-any error it lets through fails the delivery, even one written with
-`-ErrorAction Continue`, while one it catches or silences with
-`-ErrorAction SilentlyContinue` does not. Windows PowerShell 5.1 turns a
-native command's stderr into such an error, so send that output to `$null`
-or a file.
-
-| Exit | Meaning |
-|---|---|
-| 0 | Delivered. |
-| 64 | Empty or oversize input, outside the profile above, or a usage error. |
-| 65 | The hook failed, or moved, changed or replaced the file. |
-| 66 | An unsafe path: a directory on the way, the receiver, the file or the hook is a link, has another owner, or can be changed by anyone else (Linux, where the values directory must also be exactly 0700); or carries an ACE for anyone else, a deny ACE, no full control for SYSTEM, or (directory and receiver) an unprotected DACL (Windows). Nothing was read or written. |
-| 73 | The file could not be written or put into place. |
-
-`lab-values check` (`-Check` on Windows) runs the path checks alone.
-
-The seal of every Linux and Windows build, with or without `LAB_VALUES`,
-removes a leftover `deployment.json` and its temporary files and fails if
-one survives; this is the one change for builds that do not set the key. It
-removes nothing through a symlink, junction or (Linux) a directory others
-can change, and never removes a directory. With `LAB_VALUES=yes` the seal
-also checks the whole installation itself, from the root down, and only
-then runs the receiver's `check`, so a bad installation stops the build
-instead of every deployment of the image.
+The lines a build prints are fragments for a machine entry in the
+`templates.yaml` of Ragnar-Lab-Playground. Its portal knows Proxmox, AWS and
+GCP only, so it accepts the Proxmox, AWS and GCP lines; the Azure line
+(`azure: {image, vm_size, disk_gb}`) is not accepted by it (it refuses
+`azure` as an unknown backend).
 
 ## `scripts/sync_template.sh`
 
@@ -126,7 +95,11 @@ python -m pytest
 ```
 
 They need Linux (or another POSIX system) with bash, git, tar, pgrep and
-python3.
+python3. A few tests in `tests/test_image_build_powershell.py` need native
+Windows APIs (SDDL parsing and NTFS ACLs) and are skipped elsewhere; CI runs
+that file on Windows in its own job. The test that checks the pinned
+Win32-OpenSSH download against the published release runs only with
+`IMAGE_BUILD_NETWORK_TESTS=1`.
 
 ## History
 

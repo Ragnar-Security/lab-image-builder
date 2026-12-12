@@ -40,11 +40,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     is recorded, the cleanup finds the instance by this run's `image-build`
     tag and terminates it.
   - `scripts/image_build/proxmox_base_ubuntu.sh` builds the Proxmox Linux
-    base, `base-ubuntu-2404-<yyyymmdd>`, from the official Ubuntu 24.04 cloud
-    image to the README's base-template contract: `builder` with passwordless
-    sudo and no key, guest agent and OpenSSH installed, DHCP matched by
-    interface name, no host keys, empty machine ID. It is a dry run unless
-    given `--apply`, reads `PVE_HOST`, `PVE_NODE`, `PVE_STORAGE`,
+    base, `base-ubuntu-<release>-<yyyymmdd>`, from the official Ubuntu cloud
+    image of the release picked by `--release` (`2404`, the default, `2204` or
+    `2004`), to the README's base-template contract: `builder` with
+    passwordless sudo and no key, guest agent and OpenSSH installed, DHCP
+    matched by interface name, no host keys, empty machine ID. It is a dry run
+    unless given `--apply`, reads `PVE_HOST`, `PVE_NODE`, `PVE_STORAGE`,
     `PVE_BUILD_BRIDGE` and `PVE_BUILD_VLAN` from `config.env`, and builds at
     the lowest free VMID pair in 8000-8499 (+500) on the build network. It
     removes the cloud-init drive before templating and deletes its first-boot
@@ -52,6 +53,20 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     interrupted run destroys its half-made VM only when the VM carries the
     run's construction marker. The README explains how to rebuild the base for
     a new point release.
+  - `scripts/image_build/proxmox_base_rocky.sh` builds a Rocky Linux 9 base,
+    `base-rocky-9-<yyyymmdd>`, to the same contract on the shared engine
+    `proxmox_base_lib.sh`. The template is created with the `x86-64-v2-AES`
+    CPU type (RHEL 9 does not boot on the default `kvm64`), the guest agent's
+    RPC filter is opened so `guest-exec` works, and DHCP comes from one
+    NetworkManager profile matched by interface name.
+  - The Linux base cloud images are pinned: each release has one dated URL
+    and its SHA-256, kept on the node under a dated file name and fetched only
+    when absent. A file or download that does not hash to the pin stops the run
+    before anything is created. `--image-url` needs `--sha256` and a dated URL;
+    moving names (`current`, `latest`) are refused.
+  - `seal_linux.sh` also turns host SSH off on the RHEL family
+    (`sshd.service` and `sshd.socket`) and stops, before changing anything,
+    on an image with no OpenSSH unit.
   - On Proxmox, a build stops before cloning unless the recipe's `DISK_GB`
     equals the base template's disk size; the backend does not resize.
   - `scripts/image_build/proxmox_base_windows.sh` builds the Proxmox Windows

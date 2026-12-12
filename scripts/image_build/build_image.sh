@@ -2,7 +2,7 @@
 # Build a VM image from a recipe on one backend (proxmox, aws, gcp or azure).
 #
 # Usage:
-#   build_image.sh [--dry-run] [--allow-dirty] <recipe.env> <backend>
+#   build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
 #   build_image.sh --reap <backend> [--dry-run]
 #
 # Exit codes: 0 success, 2 usage or config error (only before the build
@@ -15,8 +15,9 @@
 # IMAGE_BUILD_SSH_WAIT_SECONDS), run setup (SETUP_PASSES times; a setup that
 # needs a reboot exits 100 and the core reboots the VM and waits for a new
 # boot ID), run verify,
-# seal (the matching seal script from this directory), save the image,
-# destroy the build VM. A trap destroys the build VM
+# seal (the matching seal script from this directory), save and log the image,
+# optionally write a pending catalog entry, then destroy the build VM.
+# A trap destroys the build VM
 # on every exit, so a failed or interrupted build leaves nothing running, even
 # when the signal also killed the reader of stderr (see cleanup). Only a
 # verified, sealed build is saved, logged and printed.
@@ -161,7 +162,7 @@ config_error() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
 
 usage() {
   cat >&2 <<'EOF'
-Usage: build_image.sh [--dry-run] [--allow-dirty] <recipe.env> <backend>
+Usage: build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
        build_image.sh --reap <backend> [--dry-run]
 EOF
   exit 2
@@ -796,11 +797,16 @@ trap 'on_signal 143' TERM
 
 ALLOW_DIRTY=0
 REAP_BACKEND=""
+CATALOG_DIR=""
 POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
+    --catalog-dir)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      CATALOG_DIR="$2"
+      shift ;;
     --reap)
       [ $# -ge 2 ] || usage
       REAP_BACKEND="$2"
@@ -825,11 +831,20 @@ if [ "$DRY_RUN" = 0 ] && ! command -v pgrep >/dev/null 2>&1; then
 fi
 
 if [ -n "$REAP_BACKEND" ]; then
-  [ "${#POSITIONAL[@]}" -eq 0 ] && [ "$ALLOW_DIRTY" = 0 ] || usage
+  [ "${#POSITIONAL[@]}" -eq 0 ] && [ "$ALLOW_DIRTY" = 0 ] && [ -z "$CATALOG_DIR" ] || usage
   reap "$REAP_BACKEND"
   exit $?
 fi
 [ "${#POSITIONAL[@]}" -eq 2 ] || usage
+if [ -n "$CATALOG_DIR" ]; then
+  command -v python3 >/dev/null 2>&1 || config_error "--catalog-dir requires python3"
+  pending_dir="$(CDPATH= cd -P -- "$CATALOG_DIR" 2>/dev/null && pwd -P)" \
+    || config_error "--catalog-dir must name an existing directory (got '$CATALOG_DIR')"
+  if [[ "/$CATALOG_DIR/" == */images.d/* || "$pending_dir/" == */images.d/* ]]; then
+    config_error "--catalog-dir cannot name live images.d; use a pending directory"
+  fi
+  CATALOG_DIR="$pending_dir"
+fi
 RECIPE_ARG="${POSITIONAL[0]}"
 BACKEND_ARG="${POSITIONAL[1]}"
 BASE_VAR="BASE_$(printf '%s' "$BACKEND_ARG" | tr 'a-z-' 'A-Z_')"
@@ -1033,6 +1048,25 @@ else
   LOGGED=1
 fi
 
+catalog_failed=0
+if [ -n "$CATALOG_DIR" ]; then
+  STEP="write pending catalog entry"
+  catalog_entry="$CATALOG_DIR/$IMAGE_PREFIX.json"
+  writer=(python3 "$SCRIPT_DIR/images_entry.py")
+  entry_args=("$catalog_entry" "$IMAGE_PREFIX" "$BACKEND" "$IMAGE_ID" "$IMAGE_NAME")
+  if [ "$DRY_RUN" = 1 ]; then
+    run_bg "${writer[@]}" --dry-run "${entry_args[@]}" >&2
+  elif run_bg "${writer[@]}" "${entry_args[@]}"; then
+    log "pending catalog entry: $catalog_entry"
+  else
+    catalog_failed=1
+    log "could not write the pending catalog entry for image $IMAGE_ID"
+    printf '[image-build] Rerun: ' >&2
+    printf '%q ' "${writer[@]}" "${entry_args[@]}" >&2
+    printf '\n' >&2
+  fi
+fi
+
 STEP="destroy build VM"
 backend_destroy
 DESTROYED=1
@@ -1040,3 +1074,7 @@ DESTROYED=1
 STEP="templates.yaml"
 log "templates.yaml lines for $IMAGE_NAME:"
 backend_templates_yaml "$IMAGE_ID"
+if [ "$catalog_failed" = 1 ]; then
+  STEP="write pending catalog entry"
+  exit 1
+fi

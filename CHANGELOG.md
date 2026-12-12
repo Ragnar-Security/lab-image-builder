@@ -8,6 +8,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `build_image.sh --catalog-dir DIR` writes a pending version 2 catalog image
+  entry after saving an image. It preserves results from other backends and
+  leaves promotion to the portal CLI. The version 1 snippet is unchanged.
 - An image builder, `scripts/image_build/build_image.sh`. It builds a VM image
   from a recipe on Proxmox, AWS or GCP: it starts a build VM from the
   backend's base, uploads the recipe's payload, runs setup and verify, seals

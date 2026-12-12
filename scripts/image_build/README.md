@@ -12,7 +12,7 @@ image IDs or keys. Those go in `config.env`, which is untracked.
 ## What it does
 
 ```
-build_image.sh [--dry-run] [--allow-dirty] <recipe.env> <backend>
+build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
 build_image.sh --reap <backend> [--dry-run]
 ```
 
@@ -38,7 +38,8 @@ build_image.sh --reap <backend> [--dry-run]
    build; nothing is saved.
 8. Save the image on the backend.
 9. Append a line to the build log.
-10. Destroy the build VM and print the `templates.yaml` lines.
+10. If requested, write a pending catalog image entry.
+11. Destroy the build VM and print the `templates.yaml` lines.
 
 A trap destroys the build VM on every exit, including an error, Ctrl-C,
 SIGTERM and SIGHUP, in any phase (start, SSH wait, upload, setup, verify,
@@ -115,6 +116,39 @@ Each saved image adds one tab-separated line to
 `coursework/deploy/image-build/BUILD-LOG.tsv` in the recipe's repo:
 `date, backend, image_id, image_name, base_id, recipe, commit, verify`.
 A dry run only prints the line.
+
+### Catalog image entries
+
+To prepare an image for a version 2 catalog, create a pending directory
+outside the catalog, then pass it to the builder:
+
+```bash
+mkdir -p catalog-pending
+build_image.sh --catalog-dir catalog-pending /path/to/recipe.env proxmox
+```
+
+The directory must already exist, must not be included by a live catalog,
+and requires `python3` on the build host. The builder refuses `images.d/`
+as a destination. A successful save writes `<IMAGE_PREFIX>.json` under the
+pending directory. This is a catalog fragment with only an `images` mapping.
+It records the Proxmox build and replica VMIDs and template names, or the
+saved cloud image ID. Several backends can update the same entry without
+losing each other's results. A dry run previews the entry on stderr and
+does not change the directory. The version 1 snippet still goes to stdout.
+
+If the pending write fails after the image was saved and logged, the build
+exits 1 and prints the image ID and a command to retry **only** the pending
+write after fixing its error. There is no need to build another image.
+
+After approving the pending result, run the portal's catalog CLI against the
+catalog you intend to update:
+
+```bash
+python -m app.catalog promote /path/to/catalog.next catalog-pending/example-lab.json
+```
+
+Only the portal's promotion command validates and writes the live catalog
+fragment. The builder never promotes it.
 
 ## Config keys
 

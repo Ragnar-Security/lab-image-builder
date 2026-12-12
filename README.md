@@ -13,7 +13,8 @@ image, destroys the build VM and prints the `templates.yaml` lines for the
 new image. Only a build that passed verify and seal is saved.
 
 The full runbook (config keys, recipe keys, the backend contract, tags,
-reaping, building the Proxmox base templates) is
+reaping, building the Proxmox base templates for Ubuntu, Rocky Linux and
+Windows Server) is
 [`scripts/image_build/README.md`](scripts/image_build/README.md).
 
 ## Recipes live in the repos that use them
@@ -27,9 +28,10 @@ committed before it is built.
 
 ## Quick start
 
-Requirements on the machine that runs a build: bash, git, tar, OpenSSH, and
-`python3` for the Proxmox backend, the AWS CLI v2 for AWS, `gcloud` for GCP,
-`az` for Azure.
+Requirements on the machine that runs a build: bash, git, tar, OpenSSH,
+`pgrep` (procps; a build or `--reap` refuses to start without it, a dry run
+does not need it), and, per backend, `python3` for Proxmox, the AWS CLI v2
+for AWS, `gcloud` for GCP, `az` for Azure.
 
 ```bash
 cp scripts/image_build/config.env.example scripts/image_build/config.env
@@ -126,7 +128,11 @@ python -m pytest
 ```
 
 They need Linux (or another POSIX system) with bash, git, tar, pgrep and
-python3.
+python3. A few tests in `tests/test_image_build_powershell.py` need native
+Windows APIs (SDDL parsing and NTFS ACLs) and are skipped elsewhere; CI runs
+that file on Windows in its own job. The test that checks the pinned
+Win32-OpenSSH download against the published release runs only with
+`IMAGE_BUILD_NETWORK_TESTS=1`.
 
 ## History
 

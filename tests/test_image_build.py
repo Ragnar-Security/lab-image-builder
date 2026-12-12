@@ -310,8 +310,10 @@ BASE_RECIPE = {
 # before the read works. FAKE_BOOT_HANG makes every boot-ID read hang.
 # FAKE_LAST_BOOT_TIME_DRIFT makes a LastBootUpTime read print a new value
 # every time within one boot, as one did on a Windows domain controller build.
+# A call matching FAKE_SSH_STDIN_ON copies its stdin to FAKE_SSH_STDIN_TO.
 FAKE_SSH = LOG_CALL + (
     'for a in "$@"; do last="$a"; done; printf "%s\\0" "$last" >> "$CALL_LOG.remote"\n'
+    'case "$*" in *"${FAKE_SSH_STDIN_ON:-@none@}"*) cat > "$FAKE_SSH_STDIN_TO" ;; esac\n'
     'boot="$CALL_LOG.boot"; pending="$CALL_LOG.reboot-pending"\n'
     '[ -f "$boot" ] || echo 1 > "$boot"\n'
     'case "$last" in *boot_id*|*StartTime*|*LastBootUpTime*)\n'
@@ -1144,7 +1146,8 @@ def test_recipe_bad_values_refused(tmp_path):
                                       ("SETUP_PASSES", "0"), ("DISK_GB", "big"),
                                       ("SETUP", "missing.sh"), ("PAYLOAD_DIR", "nowhere"),
                                       ("PAYLOAD_DIR", "/etc"), ("SETUP", "../setup.sh"),
-                                      ("SETUP", "it's.sh"), ("VERIFY", "/tmp/verify.sh"))):
+                                      ("SETUP", "it's.sh"), ("VERIFY", "/tmp/verify.sh"),
+                                      ("LAB_VALUES", "maybe"), ("LAB_VALUES", "YES"))):
         env, recipe = _build_env(tmp_path / str(i), **{key: value})
         result = _build(env, "--dry-run", recipe, "fake")
         assert result.returncode == 2, (key, result.stderr)
@@ -1653,3 +1656,139 @@ def test_upload_retry_stops_at_build_expiry(tmp_path):
         assert tries[-1] < sleeps[-1], calls
         events = _events("\n".join(calls), setup, verify, seal)
         assert "setup" not in events and events[-1] == "destroy", events
+
+
+# --- LAB_VALUES: the per-deployment values receiver ---------------------------
+# With LAB_VALUES=yes the core installs guest/lab-values (Linux) or
+# guest/lab-values.ps1 (Windows) after the payload upload and before setup, so
+# a setup can add the hook next to it, and the seal checks the installation.
+# The receiver travels as the stdin of the one SSH command that installs it,
+# never through a staging path. Unset or "no", the core sends no command of
+# its own; the seal's removal of a stale values file is the one change every
+# build gets (tests/test_lab_values.py).
+
+# A text only the install command holds, per OS.
+LAB_VALUES_INSTALL = {"linux": "d=\"$(mktemp -d)\"", "windows": "[Console]::In.ReadToEnd()"}
+LAB_VALUES_SEAL = {"linux": " sudo bash /tmp/image-build/seal_linux.sh no lab-values",
+                   "windows": " powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build\\seal_windows.ps1 -LabValues"}
+RECEIVER = {"linux": "lab-values", "windows": "lab-values.ps1"}
+
+
+def _line_index(lines: list, tool: str, text: str) -> int:
+    found = [i for i, line in enumerate(lines) if line.startswith(tool + " ") and text in line]
+    assert len(found) == 1, (tool, text, lines)
+    return found[0]
+
+
+def test_lab_values_yes_installs_before_setup(tmp_path):
+    for os_family in ("linux", "windows"):
+        setup, verify, seal = SCRIPTS[os_family]
+        sub = tmp_path / os_family
+        env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+        stdin = sub / "install-stdin"
+        env.update(FAKE_SSH_STDIN_ON=LAB_VALUES_INSTALL[os_family], FAKE_SSH_STDIN_TO=str(stdin))
+        result = _build(env, recipe, "fake")
+        assert result.returncode == 0, result.stderr
+        lines = _calls(sub).splitlines()
+        upload_done = _line_index(lines, *UPLOAD_STEPS[os_family][-1])
+        install = _line_index(lines, "ssh", LAB_VALUES_INSTALL[os_family])
+        first_setup = min(i for i, line in enumerate(lines) if line.startswith("ssh ") and setup in line)
+        assert upload_done < install < first_setup, lines
+        # Without -n: the receiver from this repo is the command's stdin.
+        assert " -n " not in lines[install], lines[install]
+        assert stdin.read_bytes() == (IMAGE_BUILD / "guest" / RECEIVER[os_family]).read_bytes()
+        # No copy of the receiver goes anywhere a guest user could know.
+        scp = [line.split(" ")[-2:] for line in lines if line.startswith("scp ")]
+        assert not [s for s in scp if "/guest/" in s[0].replace("\\", "/") or "lab-values" in s[1].lower()], scp
+        assert not [c for c in _remote_lines(sub) if "image-build-lab-values" in c], _remote_lines(sub)
+        seal_line = lines[_line_index(lines, "ssh", seal)]
+        assert seal_line.endswith(LAB_VALUES_SEAL[os_family]), seal_line
+        assert _events("\n".join(lines), setup, verify, seal) == [
+            "check_config", "resolve_base", "start", "upload", "setup", "verify", "seal", "save", "destroy"]
+
+
+def test_lab_values_unset_is_no_and_sends_no_command(tmp_path):
+    for os_family in ("linux", "windows"):
+        runs = {}
+        for value in (None, "no"):
+            sub = tmp_path / f"{os_family}-{value}"
+            env, recipe = _build_env(sub, os_family, **({} if value is None else {"LAB_VALUES": value}))
+            result = _build(env, recipe, "fake")
+            assert result.returncode == 0, result.stderr
+            scp_targets = [line.rsplit(" ", 1)[1] for line in _remote_commands(_calls(sub), "scp")]
+            runs[value] = (_remote_lines(sub), scp_targets, result.stderr)
+        assert runs[None][:2] == runs["no"][:2]
+        remote, scp_targets, stderr = runs[None]
+        assert not [c for c in remote + scp_targets if "lab-values" in c.lower() or "LabValues" in c], remote
+        assert not [c for c in remote if LAB_VALUES_INSTALL[os_family] in c], remote
+        assert "LAB_VALUES" not in stderr
+        seal = [c for c in remote if SCRIPTS[os_family][2] in c]
+        assert seal == [{"linux": "sudo bash /tmp/image-build/seal_linux.sh no",
+                         "windows": "powershell -NoProfile -ExecutionPolicy Bypass -File "
+                                    "C:\\image-build\\seal_windows.ps1"}[os_family]], seal
+
+
+def test_lab_values_dry_run_shows_the_install(tmp_path):
+    for os_family in ("linux", "windows"):
+        sub = tmp_path / os_family
+        env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+        result = _build(env, "--dry-run", recipe, "fake")
+        assert result.returncode == 0, result.stderr
+        assert _remote_commands(_calls(sub), "ssh") == [] and _remote_commands(_calls(sub), "scp") == []
+        assert "LAB_VALUES=yes" in result.stderr
+        printed = [line for line in result.stderr.splitlines() if line.startswith("DRY-RUN: ")]
+        assert [line for line in printed if line.startswith("DRY-RUN: ssh ") and LAB_VALUES_INSTALL[os_family] in line], printed
+        assert [line for line in printed if line.endswith(LAB_VALUES_SEAL[os_family])], printed
+
+
+def test_lab_values_install_retried_only_on_255(tmp_path):
+    for os_family, marker in LAB_VALUES_INSTALL.items():
+        setup, verify, seal = SCRIPTS[os_family]
+        sub = tmp_path / f"{os_family}-retried"
+        env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+        _fail(env, "ssh", marker, 255, times=2)
+        result = _build(env, recipe, "fake")
+        assert result.returncode == 0, (marker, result.stderr)
+        assert len(_matching(_calls(sub), "ssh", marker)) == 3, marker
+
+        sub = tmp_path / f"{os_family}-failed"
+        env, recipe = _build_env(sub, os_family, LAB_VALUES="yes")
+        _fail(env, "ssh", marker, 66, times=1)
+        result = _build(env, recipe, "fake")
+        assert result.returncode == 1, (marker, result.stderr)
+        calls = _calls(sub)
+        assert len(_matching(calls, "ssh", marker)) == 1, marker
+        assert "(exit 66)" in result.stderr, result.stderr
+        events = _events(calls, setup, verify, seal)
+        assert "setup" not in events and "save" not in events and events[-1] == "destroy", events
+
+
+def test_lab_values_install_command_installs_from_stdin(tmp_path):
+    # The Linux install command, run here as the VM's root shell would (sudo
+    # dropped), with the receiver as its stdin: it installs, and leaves no
+    # staging directory behind.
+    from tests.test_lab_values import FAKE_STAT, _system_modes
+    env, recipe = _build_env(tmp_path, LAB_VALUES="yes")
+    assert _build(env, recipe, "fake").returncode == 0
+    command, = [c for c in _remote_lines(tmp_path) if LAB_VALUES_INSTALL["linux"] in c]
+    assert command.startswith("sudo bash -c "), command
+    root = tmp_path / "guest"
+    (root / "etc").mkdir(parents=True)
+    (root / "usr/local/sbin").mkdir(parents=True)
+    _system_modes(root)
+    bin_dir = tmp_path / "guest-bin"
+    bin_dir.mkdir()
+    _tool(bin_dir, "stat", FAKE_STAT)
+    _tool(bin_dir, "chown", "exit 0\n")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    receiver = IMAGE_BUILD / "guest" / "lab-values"
+    with receiver.open("rb") as stdin:
+        ran = subprocess.run(["sh", "-c", command.removeprefix("sudo ")], stdin=stdin,
+                             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": str(staging),
+                                  "LAB_VALUES_ROOT": str(root)},
+                             capture_output=True, timeout=60)
+    assert ran.returncode == 0, ran
+    assert (root / "usr/local/sbin/lab-values").read_bytes() == receiver.read_bytes()
+    assert (root / "etc/lab-playground").is_dir()
+    assert list(staging.iterdir()) == []

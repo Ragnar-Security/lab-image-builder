@@ -45,8 +45,11 @@
 #               BACKEND_RECIPE_KEYS), AWS_DISK_GB GCP_DISK_GB AZURE_DISK_GB
 #               (each overrides DISK_GB on its own backend only; Proxmox
 #               always uses DISK_GB), PAYLOAD_EXCLUDE (space-separated tar
-#               --exclude globs). BASE_<BACKEND> is required for the backend
-#               named (BASE_AZURE only when building on azure).
+#               --exclude globs), LAB_VALUES (no; yes installs the
+#               per-deployment values receiver, guest/lab-values or
+#               guest/lab-values.ps1, before setup). BASE_<BACKEND> is
+#               required for the backend named (BASE_AZURE only when
+#               building on azure).
 #               PAYLOAD_DIR is relative to the recipe; SETUP and VERIFY are
 #               relative to PAYLOAD_DIR.
 #   IMAGE_BUILD_TTL_MINUTES   expiry tagged on build resources (default 240).
@@ -116,7 +119,7 @@ PROG="build_image.sh"
 RECIPE_REQUIRED=(IMAGE_PREFIX OS_FAMILY PAYLOAD_DIR SETUP VERIFY BASE_PROXMOX BASE_AWS BASE_GCP
                  DISK_GB AWS_INSTANCE_TYPE GCP_MACHINE_TYPE PVE_MEMORY_MB PVE_CORES)
 RECIPE_OPTIONAL=(SETUP_PASSES KEEP_SSH GCP_IMAGE_FAMILY AZURE_VM_SIZE AWS_DISK_GB GCP_DISK_GB AZURE_DISK_GB
-                 PAYLOAD_EXCLUDE)
+                 PAYLOAD_EXCLUDE LAB_VALUES)
 BACKEND_FUNCTIONS=(backend_check_config backend_resolve_base backend_start backend_save
                    backend_destroy backend_leftovers backend_destroy_id backend_templates_yaml)
 # The build log, relative to the recipe repo's root. It is excluded from the
@@ -346,6 +349,8 @@ ssh_setup() {
 
 # One command line on the build VM, as the SSH user. Its output goes to stderr.
 rssh() { mutate ssh -n "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$SSH_TARGET" "$1" >&2; }
+# The same, with local file $1 as the remote command's stdin.
+rssh_input() { mutate ssh "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$SSH_TARGET" "$2" <"$1" >&2; }
 rscp() { mutate scp "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$1" "$SSH_TARGET:$2" >&2; }
 
 # A command as root (Linux) or in PowerShell (Windows).
@@ -438,6 +443,35 @@ remote_upload() {
       remote_run 'if (Get-Command tar.exe -ErrorAction SilentlyContinue) { tar.exe -xzf C:\image-build\payload.tgz -C C:\image-build } else { & C:\image-build\expand_payload.ps1 -Archive C:\image-build\payload.tgz -Destination C:\image-build }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
     upload_step "$deadline" "remove payload.tgz" \
       remote_run 'if (Test-Path C:\image-build\payload.tgz) { Remove-Item -Force C:\image-build\payload.tgz }; if (Test-Path C:\image-build\expand_payload.ps1) { Remove-Item -Force C:\image-build\expand_payload.ps1 }'
+  fi
+}
+
+# With LAB_VALUES=yes: install the per-deployment values receiver
+# (guest/lab-values as /usr/local/sbin/lab-values, or guest/lab-values.ps1
+# in C:\ProgramData\LabPlayground), after the payload upload and before
+# setup, so a setup can put its hook next to it. The receiver travels as the
+# stdin of the one SSH command that installs it: that command writes it into
+# a directory it has just created under a random name, readable only by
+# root (Linux) or SYSTEM and Administrators (Windows, the ACL set in the
+# create call), runs its install, and removes the directory. No step leaves
+# it at a path a guest user could know or claim in advance. The command is
+# idempotent and retried like an upload step.
+LAB_VALUES_INSTALL_LINUX='umask 077; d="$(mktemp -d)" || exit 1; rc=0; cat > "$d/lab-values" && bash "$d/lab-values" install || rc=$?; rm -rf -- "$d"; exit "$rc"'
+# One line, no double quote: Windows OpenSSH hands it to cmd.exe.
+LAB_VALUES_INSTALL_WINDOWS="$(cat <<'EOF'
+$ErrorActionPreference = 'Stop'; $rc = 1; $d = $null; try { $t = [Console]::In.ReadToEnd(); $s = New-Object System.Security.AccessControl.DirectorySecurity; $s.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'); $d = Join-Path $env:ProgramData ('image-build-' + [guid]::NewGuid().ToString('N')); [void][System.IO.Directory]::CreateDirectory($d, $s); $f = Join-Path $d 'lab-values.ps1'; [System.IO.File]::WriteAllText($f, $t); powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $f -Install; $rc = $LASTEXITCODE } finally { if ($d -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Recurse -Force } }; exit $rc
+EOF
+)"
+remote_install_lab_values() {
+  local deadline=$((SECONDS + SSH_WAIT_SECONDS))
+  [ "$deadline" -le "$BUILD_EXPIRY_DEADLINE" ] || deadline="$BUILD_EXPIRY_DEADLINE"
+  if [ "$OS_FAMILY" = linux ]; then
+    upload_step "$deadline" "install lab-values" \
+      rssh_input "$SCRIPT_DIR/guest/lab-values" "sudo bash -c $(sq "$LAB_VALUES_INSTALL_LINUX")"
+  else
+    upload_step "$deadline" "install lab-values.ps1" \
+      rssh_input "$SCRIPT_DIR/guest/lab-values.ps1" \
+      "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$LAB_VALUES_INSTALL_WINDOWS\""
   fi
 }
 
@@ -592,15 +626,19 @@ ensure_payload() {
 }
 
 # Called under `||`, where errexit is off: every step chains explicitly.
+# With LAB_VALUES=yes the seal also checks the values receiver's installation.
 remote_seal() {
   if [ "$OS_FAMILY" = linux ]; then
+    local lab_values=""
+    if [ "$LAB_VALUES" = yes ]; then lab_values=" lab-values"; fi
     rscp "$SCRIPT_DIR/seal_linux.sh" /tmp/image-build/seal_linux.sh || return
-    rssh "sudo bash /tmp/image-build/seal_linux.sh $KEEP_SSH"
+    rssh "sudo bash /tmp/image-build/seal_linux.sh $KEEP_SSH$lab_values"
   else
-    local keep=""
+    local keep="" lab_values=""
     if [ "$KEEP_SSH" = yes ]; then keep=" -KeepSsh"; fi
+    if [ "$LAB_VALUES" = yes ]; then lab_values=" -LabValues"; fi
     rscp "$SCRIPT_DIR/seal_windows.ps1" C:/image-build/seal_windows.ps1 || return
-    rssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build\\seal_windows.ps1$keep"
+    rssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\image-build\\seal_windows.ps1$keep$lab_values"
   fi
 }
 
@@ -824,8 +862,10 @@ SETUP_PASSES="${SETUP_PASSES:-1}"
 KEEP_SSH="${KEEP_SSH:-no}"
 GCP_IMAGE_FAMILY="${GCP_IMAGE_FAMILY:-$IMAGE_PREFIX}"
 PAYLOAD_EXCLUDE="${PAYLOAD_EXCLUDE:-}"
+LAB_VALUES="${LAB_VALUES:-no}"
 case "$OS_FAMILY" in linux|windows) ;; *) config_error "OS_FAMILY must be linux or windows (got '$OS_FAMILY')" ;; esac
 case "$KEEP_SSH" in yes|no) ;; *) config_error "KEEP_SSH must be yes or no (got '$KEEP_SSH')" ;; esac
+case "$LAB_VALUES" in yes|no) ;; *) config_error "LAB_VALUES must be yes or no (got '$LAB_VALUES')" ;; esac
 for key in SETUP_PASSES DISK_GB PVE_MEMORY_MB PVE_CORES; do
   is_posint "${!key}" || config_error "$key must be a positive integer (got '${!key}')"
 done
@@ -922,6 +962,12 @@ wait_ssh "$SSH_WAIT_SECONDS"
 
 STEP="upload payload"
 remote_upload "$PAYLOAD_PATH"
+
+if [ "$LAB_VALUES" = yes ]; then
+  STEP="install lab-values"
+  log "LAB_VALUES=yes: installing the per-deployment values receiver before setup"
+  remote_install_lab_values
+fi
 
 for ((pass = 1; pass <= SETUP_PASSES; pass++)); do
   STEP="setup pass $pass/$SETUP_PASSES"

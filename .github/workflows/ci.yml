@@ -1,24 +1,17 @@
 name: CI
 
-# A change that touches only documentation runs no CI: no test reads these
-# files. This works because no status check is required on main; if one ever
-# is, a skipped workflow never reports and such pull requests would wait
-# forever, so switch to job-level conditions then.
+# Every pull request and push to main runs both jobs, so both checks always
+# report and can be required on main. Each job first decides its own scope:
+# a change that touches only documentation (Markdown anywhere, docs/, LICENSE)
+# skips the test steps, because no test reads those files. Anything else, an
+# empty or unreadable diff, or a push that starts a new branch runs the full
+# job. The decision lives inside each job, not in a separate job, so a failed
+# classification fails the check instead of skipping it.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.gitignore'
-      - 'LICENSE'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.gitignore'
-      - 'LICENSE'
 
 permissions:
   contents: read
@@ -32,8 +25,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Decide scope
+        id: scope
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: bash .github/scripts/ci-scope.sh
 
       - name: Set up Python
+        if: steps.scope.outputs.full == 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -43,6 +47,7 @@ jobs:
       # and git. ssh, scp, ssh-keygen and the cloud CLIs are faked. The AWS
       # tests marked real_cli use the runner's own AWS CLI and skip without it.
       - name: Install OS tools
+        if: steps.scope.outputs.full == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -50,10 +55,12 @@ jobs:
 
       # Same pin as the dev group in pyproject.toml.
       - name: Install pytest
+        if: steps.scope.outputs.full == 'true'
         run: pip install pytest==9.0.3
 
       - name: Run tests
-        run: python -m pytest -q --tb=short
+        if: steps.scope.outputs.full == 'true'
+        run: python -m pytest -q --tb=short -rs
 
   windows-powershell:
     name: Windows PowerShell
@@ -63,16 +70,29 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Decide scope
+        id: scope
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: bash .github/scripts/ci-scope.sh
 
       - name: Set up Python
+        if: steps.scope.outputs.full == 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
       - name: Install pytest
+        if: steps.scope.outputs.full == 'true'
         run: pip install pytest==9.0.3
 
       # The seal's SDDL and NTFS ACL tests need native Windows APIs.
       - name: Run PowerShell tests
+        if: steps.scope.outputs.full == 'true'
         shell: powershell
-        run: python -m pytest -q --tb=short tests/test_image_build_powershell.py
+        run: python -m pytest -q --tb=short -rs tests/test_image_build_powershell.py

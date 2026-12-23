@@ -220,7 +220,8 @@ FAILURES = {
     "no-result": ({"FAKE_PROOF_RESULT": ""}, "leftovers", "no result"),
     "same-host-keys": ({"FAKE_SAME_HOST_KEYS": "1"}, "host keys", "same SSH host key"),
     # Six answers for the build VM (after its start and its setup), then none.
-    "no-ssh": ({"FAKE_SSH_PROBES": "0 0 0 0 0 0 255", "IMAGE_BUILD_SSH_WAIT_SECONDS": "1"}, "wait for SSH",
+    # The wait counts whole seconds and holds for the build VM too: not 1.
+    "no-ssh": ({"FAKE_SSH_PROBES": "0 0 0 0 0 0 255", "IMAGE_BUILD_SSH_WAIT_SECONDS": "4"}, "wait for SSH",
                "no stable SSH"),
     "proof-script": ({"FAKE_SSH_FAIL_ON": "prove.sh"}, "prove.sh", "exit 1"),
     "start": ({"FAKE_MIDFAIL": "backend_prove_start"}, "start VM", ""),
@@ -269,7 +270,7 @@ def test_failed_proof(tmp_path, name):
 def test_failed_replica_proof_names_the_replica(tmp_path):
     env, recipe = _proof_env(tmp_path)
     # Host keys are read in the build VM, the first copy and the replica.
-    env.update(FAKE_REPLICA="1", FAKE_SSH_PROBES="0 " * 9 + "255", IMAGE_BUILD_SSH_WAIT_SECONDS="1")
+    env.update(FAKE_REPLICA="1", FAKE_SSH_PROBES="0 " * 9 + "255", IMAGE_BUILD_SSH_WAIT_SECONDS="4")
     pending = tmp_path / "pending"
     pending.mkdir()
     result = _build(env, "--catalog-dir", pending, recipe, "fake")

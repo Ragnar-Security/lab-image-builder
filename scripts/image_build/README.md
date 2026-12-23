@@ -636,6 +636,23 @@ when `qm config` says exactly that its config file does not exist,
 `/etc/pve/nodes` is readable, and no node holds the VMID. Any other failure
 to read the config (the cluster filesystem down, say) fails the destroy.
 
+**A build past its expiry.** Nothing stops a build that outlives
+`IMAGE_BUILD_TTL_MINUTES`; if no `--reap` ran meanwhile, it saves its image as
+usual. If a reap destroyed its VM, another build may have been given the same
+VMID, so the save checks the run's tag on the node, in the same remote command,
+before each step that changes the VM: the shutdown (or stop), the rename and
+`qm template`. A VM that is gone or not this run's is left alone, and the
+build fails (exit 1) with nothing saved or logged. Raise
+`IMAGE_BUILD_TTL_MINUTES` for a build that takes longer than 4 hours.
+
+**The VMID lock.** Each of those steps and each node-side destroy (a cleanup's
+or a reap's, from any build host) runs under `flock` on
+`/run/lock/image-build-<vmid>.lock` on `PVE_NODE`, so a reap cannot run inside
+a save step. One waits up to 10 minutes for the other, then fails and changes
+nothing. The lock files are empty; leave them in place. Builder versions
+without this lock do not take part in it, so do not mix versions on one
+cluster.
+
 **SSH to the nodes.** Every call gives up connecting after 10 seconds, and
 ends when the node has not answered for 2 minutes. A long command that prints
 nothing (a clone, a dump) is not cut.

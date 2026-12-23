@@ -17,7 +17,12 @@
 # yet, being held as `lock: clone`, and a destroy that finds no tag refuses
 # it), and "image=<image-name>" once it is a template. A destroy re-checks the
 # tag on the node, in the same remote command, immediately before `qm stop`
-# and again before `qm destroy`, and never destroys a template.
+# and again before `qm destroy`, and never destroys a template. The save
+# checks it the same way before each step that changes the VM (shutdown or
+# stop, rename, template): past the build's expiry a reap may destroy the VM,
+# and another build may then own its VMID. Each of these remote commands holds
+# the VMID's lock on the node (_pve_locked), so a save step and a destroy
+# never overlap.
 #
 # Config: PVE_HOST and PVE_REPLICA_HOST are SSH addresses (root, key auth);
 # PVE_NODE and PVE_REPLICA_NODE are the cluster's node names, as in
@@ -32,6 +37,9 @@ _PVE_BLOCK_MIN=8000
 _PVE_BLOCK_MAX=8499
 _PVE_LEFTOVER_MAX=8999
 _PVE_REPLICA_OFFSET=500
+# How long a save step or a destroy waits for the VMID's lock: longer than
+# the longest holder, a save's `qm shutdown --timeout 300`.
+_PVE_LOCK_WAIT=600
 # Connecting is bounded, and a connection whose node stops answering ends
 # after two minutes; a long command that prints nothing is not cut.
 _PVE_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
@@ -108,8 +116,10 @@ elif mode == "inrange":
                     if r.get("type") == "qemu" and r.get("node") == node
                     and int(r.get("template") or 0) == 0 and lo <= vmid(r) <= hi):
         print(v)
-elif mode == "istemplate":
-    print(1 if int(load().get("template") or 0) == 1 else 0)
+elif mode == "saved":
+    # The VM is a template and still carries this run's tag.
+    cfg = load()
+    print(1 if int(cfg.get("template") or 0) == 1 and "image-build=" + args[0] in tags(cfg) else 0)
 elif mode == "disksize":
     # scsi0 reads like "store:vm-100-disk-0,discard=on,size=20G"; the size may
     # be written as 20.5G or 3584M. Prints "<whole GiB, or - if not whole>
@@ -193,8 +203,8 @@ _pve_free_vmid() {
   _pve_resources | _pve_py free "$_PVE_BLOCK_MIN" "$_PVE_BLOCK_MAX" "$_PVE_REPLICA_OFFSET"
 }
 
-_pve_is_template() {
-  _pve_config "$1" | _pve_py istemplate
+_pve_is_saved() {
+  _pve_config "$1" | _pve_py saved "$RUN_ID"
 }
 
 # The base's boot disk (scsi0) size in GB, from its config.
@@ -275,16 +285,32 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 EOF
 }
 
-# The node-side destroy of VMID $1: one sh script, so the tag is checked by
-# the node itself immediately before `qm stop` and again before `qm destroy`,
-# with no round trip in which the VMID could be freed and reused. $2 is a
-# shell condition on $w (the description's words, one per line); $3 says why
-# a VM failing it is refused. A VM that does not exist is fine (exit 0): qm
-# must report exactly that, /etc/pve/nodes must be readable, and no node may
-# hold the VMID. One that fails $2, is a template, or is not a VM on this node
-# is refused (exit 3). A config that cannot be read for any other reason (the
-# cluster filesystem down, say) fails the destroy (exit 4).
-_pve_destroy_script() {
+# Run sh script $2 on the node with VMID $1's lock held, so a save step and a
+# destroy (a cleanup's or a reap's, from any build host) exclude each other.
+# flock holds it on the node until the script is done, even after the SSH
+# session was cut; -o keeps the descriptor from the tools the script runs
+# (LVM warns about one). The file is never removed, or a later holder could
+# lock a different one.
+_pve_locked() {
+  local rc=0
+  mutate pve flock -o -w "$_PVE_LOCK_WAIT" -E 75 "/run/lock/image-build-$1.lock" sh -c "$2" >&2 || rc=$?
+  if [ "$rc" -eq 75 ]; then
+    echo "proxmox: another save or destroy held the lock of VM $1 for ${_PVE_LOCK_WAIT}s; nothing was changed" >&2
+  fi
+  return "$rc"
+}
+
+# The start of a node-side script that changes VMID $1: it defines `check`,
+# which the script calls immediately before each change, so the tag is checked
+# by the node itself, with no round trip in which the VMID could be freed and
+# reused. $2 is a shell condition on $w (the description's words, one per
+# line); $3 says why a VM failing it is refused; $4 is what did not happen
+# then ("not destroyed"). A VM that does not exist ends the script with $5 and
+# exit $6: qm must report exactly that, /etc/pve/nodes must be readable, and
+# no node may hold the VMID. One that fails $2, is a template, or is not a VM
+# on this node is refused (exit 3). A config that cannot be read for any other
+# reason (the cluster filesystem down, say) fails the script (exit 4).
+_pve_check_script() {
   cat <<EOF
 set -e
 v=$1
@@ -294,35 +320,60 @@ check() {
     case "\$e" in
       *"/\$v.conf' does not exist"*) ;;
       *)
-        echo "proxmox: cannot read the config of VM \$v (\${e:-qm config failed}); not destroyed" >&2
+        echo "proxmox: cannot read the config of VM \$v (\${e:-qm config failed}); $4" >&2
         exit 4 ;;
     esac
     if ! ls -d /etc/pve/nodes >/dev/null 2>&1; then
-      echo "proxmox: /etc/pve/nodes is not readable (cluster filesystem down?); VM \$v not destroyed" >&2
+      echo "proxmox: /etc/pve/nodes is not readable (cluster filesystem down?); VM \$v $4" >&2
       exit 4
     fi
     if [ -n "\$(ls /etc/pve/nodes/*/qemu-server/\$v.conf /etc/pve/nodes/*/lxc/\$v.conf 2>/dev/null)" ]; then
-      echo "proxmox: VMID \$v is not a VM on this node; not destroyed" >&2
+      echo "proxmox: VMID \$v is not a VM on this node; $4" >&2
       exit 3
     fi
-    echo "proxmox: VM \$v does not exist; nothing to destroy" >&2
-    exit 0
+    echo "proxmox: VM \$v does not exist; $5" >&2
+    exit $6
   fi
   if printf '%s\n' "\$c" | grep -qx 'template: 1'; then
-    echo "proxmox: VM \$v is a template; not destroyed" >&2
+    echo "proxmox: VM \$v is a template; $4" >&2
     exit 3
   fi
   w=\$(printf '%s\n' "\$c" | sed -n 's/^description: //p' | tr ' ' '\n')
   if ! { $2; }; then
-    echo "proxmox: VM \$v $3; not destroyed" >&2
+    echo "proxmox: VM \$v $3; $4" >&2
     exit 3
   fi
 }
-check
-qm stop \$v
-check
-qm destroy \$v --purge 1
 EOF
+}
+
+# The node-side destroy of VMID $1; $2 and $3 as for _pve_check_script. A VM
+# that does not exist is fine.
+_pve_destroy_script() {
+  _pve_check_script "$1" "$2" "$3" "not destroyed" "nothing to destroy" 0
+  cat <<'EOF'
+check
+qm stop $v
+check
+qm destroy $v --purge 1
+EOF
+}
+
+# Sets _PVE_OWNED, the condition on $w that a VM carries this run's tag.
+_PVE_OWNED=""
+_pve_set_owned() {
+  [[ "$RUN_ID" =~ ^ib-[0-9]{12}-[0-9a-f]{4}([0-9a-f]{12})?$ ]] || die "proxmox: unexpected run ID '$RUN_ID'"
+  _PVE_OWNED='printf "%s\n" "$w" | grep -qxF image-build='"$RUN_ID"
+}
+
+# One step of the save: run $2 (sh commands on $v, each change after a `check`)
+# on this run's VM $1 only.
+_pve_save_step() {
+  local script
+  _pve_set_owned
+  script="$(_pve_check_script "$1" "$_PVE_OWNED" "is not tagged image-build=$RUN_ID" \
+    "not saved" "not saved" 3)"
+  _pve_locked "$1" "$script"$'\n'"$2"
 }
 
 # --- contract -------------------------------------------------------------------
@@ -431,27 +482,33 @@ backend_start() {
 }
 
 backend_save() {
-  local name="$1" vmid="$BUILD_VM_ID" replica rc=0
+  local name="$1" vmid="$BUILD_VM_ID" replica rc=0 saved
   _pve_guard_vmid "$vmid" "$_PVE_BLOCK_MAX"
   replica=$((vmid + _PVE_REPLICA_OFFSET))
 
-  mutate pve qm shutdown "$vmid" --timeout 300 >&2 || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "proxmox: shutdown of VM $vmid failed (exit $rc); stopping it" >&2
-    mutate pve qm stop "$vmid" >&2
-  fi
+  # Three remote commands, not one: a node goes on with a command whose SSH
+  # session was cut, and an interrupted build must not become a template.
+  _pve_save_step "$vmid" 'check
+if ! qm shutdown $v --timeout 300; then
+  echo "proxmox: shutdown of VM $v failed; stopping it" >&2
+  check
+  qm stop $v
+fi'
   # The build tag stays until the VM is a template, so a VM whose save fails
   # before that is still destroyed (by the core) or reaped.
-  mutate pve qm set "$vmid" --name "$name" >&2
-  rc=0
-  mutate pve qm template "$vmid" >&2 || rc=$?
+  _pve_save_step "$vmid" "check
+qm set \$v --name $(_pve_q "$name")"
+  _pve_save_step "$vmid" 'check
+qm template $v' || rc=$?
   if [ "$rc" -ne 0 ]; then
-    # The conversion may have happened even though the call failed.
-    if [ "$(query 0 _pve_is_template "$vmid")" = 1 ]; then
+    # The conversion may have happened even though the call failed. Only a
+    # template with this run's tag counts: the VMID may be another build's.
+    capture saved query 0 _pve_is_saved "$vmid" || saved=unknown
+    if [ "$saved" = 1 ]; then
       BUILD_VM_ID=""
       die "proxmox: 'qm template $vmid' reported failure (exit $rc), but VM $vmid is now a template; it is neither replicated nor logged: delete it on $PVE_NODE (qm destroy $vmid) or finish the save by hand"
     fi
-    die "proxmox: 'qm template $vmid' failed (exit $rc); VM $vmid is not a template"
+    die "proxmox: 'qm template $vmid' failed (exit $rc); this run's VM $vmid is not known to be a template"
   fi
   # The build VM is the template now: the core must not destroy it.
   BUILD_VM_ID=""
@@ -472,14 +529,13 @@ backend_save() {
 }
 
 backend_destroy() {
-  local vmid="$BUILD_VM_ID" owned
+  local vmid="$BUILD_VM_ID"
   if [ -z "$vmid" ]; then
     return 0
   fi
   _pve_guard_vmid "$vmid" "$_PVE_BLOCK_MAX"
-  [[ "$RUN_ID" =~ ^ib-[0-9]{12}-[0-9a-f]{4}([0-9a-f]{12})?$ ]] || die "proxmox: unexpected run ID '$RUN_ID'"
-  owned='printf "%s\n" "$w" | grep -qxF image-build='"$RUN_ID"
-  mutate pve sh -c "$(_pve_destroy_script "$vmid" "$owned" "is not tagged image-build=$RUN_ID")" >&2
+  _pve_set_owned
+  _pve_locked "$vmid" "$(_pve_destroy_script "$vmid" "$_PVE_OWNED" "is not tagged image-build=$RUN_ID")"
   BUILD_VM_ID=""
 }
 
@@ -501,7 +557,7 @@ backend_destroy_id() {
   # Re-checked on the node, in the destroy command itself: one image-build tag
   # in RUN_ID format, and one 12-digit expiry in the past.
   expired='[ "$(printf "%s\n" "$w" | grep -c "^image-build=")" = 1 ] && printf "%s\n" "$w" | grep -qx "image-build=ib-[0-9]\{12\}-[0-9a-f]\{4\}\([0-9a-f]\{12\}\)\{0,1\}" && e=$(printf "%s\n" "$w" | sed -n "s/^image-build-expires=//p") && [ "$(printf "%s\n" "$e" | grep -cx "[0-9]\{12\}")" = 1 ] && [ "$e" -lt '"$now"' ]'
-  mutate pve sh -c "$(_pve_destroy_script "$1" "$expired" "is not a tagged, expired build VM")" >&2
+  _pve_locked "$1" "$(_pve_destroy_script "$1" "$expired" "is not a tagged, expired build VM")"
 }
 
 backend_templates_yaml() {

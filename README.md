@@ -139,8 +139,8 @@ pip install pytest==9.0.3
 python -m pytest
 ```
 
-They need Linux (or another POSIX system) with bash, git, tar, pgrep and
-python3. A few tests in `tests/test_image_build_powershell.py` need native
+They need Linux (or another POSIX system) with bash, git, tar, pgrep, flock
+and python3. A few tests in `tests/test_image_build_powershell.py` need native
 Windows APIs (SDDL parsing and NTFS ACLs) and are skipped elsewhere; CI runs
 that file on Windows in its own job. The test that checks the pinned
 Win32-OpenSSH download against the published release runs only with

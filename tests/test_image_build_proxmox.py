@@ -53,11 +53,14 @@ NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls",
 # held to $PVE_LOG.locks.
 # FAKE_PVE_TAKEOVER="<when>|<guest JSON>": VMID 8000 changes hands (a guest of
 # null: it is destroyed) when a command for the build VM contains <when>, or
-# once `qm <when>` that made or changed 8000 is done.
+# once `qm <when>` that made or changed 8000 is done. FAKE_PVE_TAKEOVER_VMID
+# names another VMID; "<image>" in the guest is the name of the image being
+# built, taken from the candidate at 8000.
 # In a copy of a saved image, the result file reads "ok", or a finding when the
 # running VM is on the node FAKE_PROOF_FAILS_ON names. Host keys carry the name
 # of the running VM, its run ID, so every VM has its own.
 # FAKE_PVE_FAIL="<node> <command prefix>" makes that node command fail;
+# FAKE_PVE_LOST_REPLY=<the same> lets it do its work and then reports a failure;
 # FAKE_PVE_UNREACHABLE=<node> makes every ssh to that node fail.
 # FAKE_PVE_SCP=fail|hang: the transfer stops with only part of the file there.
 FAKE_PVE = r'''#!/usr/bin/env python3
@@ -84,10 +87,15 @@ def log_lock(sub, vmid):
 
 def takeover(when, state):
     event, _, guest = os.environ.get("FAKE_PVE_TAKEOVER", "").partition("|")
-    if event and event in when:
-        state["guests"].pop("8000", None)
+    vmid = os.environ.get("FAKE_PVE_TAKEOVER_VMID", "8000")
+    if event and event in when and not state.get("taken"):
+        if "<image>" in guest:
+            words = state["guests"]["8000"]["description"].split()
+            guest = guest.replace("<image>", words[0][len("image-candidate="):])
+        state["guests"].pop(vmid, None)
         if json.loads(guest):
-            state["guests"]["8000"] = json.loads(guest)
+            state["guests"][vmid] = json.loads(guest)
+        state["taken"] = True
 
 
 if prog == "ssh":
@@ -150,6 +158,9 @@ dumps = state.setdefault("dumps", {}).setdefault(node, [])
 def done(code=0):
     with open(path, "w") as f:
         json.dump(state, f)
+    lost = os.environ.get("FAKE_PVE_LOST_REPLY")
+    if lost and (node + " " + shlex.join(w)).startswith(lost):
+        code = 255
     sys.exit(code)
 
 
@@ -1084,6 +1095,12 @@ def _build_run(result) -> str:
     return re.search(r"\] run (ib-\S+): ", result.stderr).group(1)
 
 
+def _mark(result, state: str = "image") -> str:
+    """The description of this build's image in one state: the image's name and
+    the run that built it."""
+    return f"{state}={_image_name(result)} image-run={_build_run(result)}"
+
+
 def _delete_lines(result) -> list:
     """(address, VMID) of each delete command printed."""
     return re.findall(r"ssh root@(\S+) qm destroy (\d+) --purge$", result.stderr, re.M)
@@ -1095,12 +1112,13 @@ PROVEN = "docker-host-abc1234-202611010000"
 @pytest.mark.parametrize("pattern", ["docker-host-*", "*"])
 def test_candidate_is_never_a_base(tmp_path, pattern):
     # Newer than the proven one: a candidate whose build died, a failed one,
-    # and one this builder has just failed itself.
+    # and one this builder has just failed itself. The run IDs planted here end
+    # in digits only, so they would rank as the newest if they were not left out.
     guests = _cluster(**{
         "8110": _guest("pve", PROVEN, template=1, description=f"image={PROVEN}"),
-        "8111": _guest("pve", "ib-209911080000-0123456789012345", template=1,
+        "8111": _guest("pve", "ib-209911080000-9123456789012345", template=1,
                        description="image-candidate=docker-host-abc1234-209911080000"),
-        "8112": _guest("pve", "ib-209911090000-1234567890123456", template=1,
+        "8112": _guest("pve", "ib-209911090000-9234567890123456", template=1,
                        description="image-failed=docker-host-abc1234-209911090000"),
     })
     env, recipe = _proof_env(tmp_path, guests, IMAGE_PREFIX="docker-host", BASE_PROXMOX=pattern)
@@ -1113,6 +1131,17 @@ def test_candidate_is_never_a_base(tmp_path, pattern):
     # Neither build started from anything but the proven template.
     assert [c.split()[2] for c in _clones(tmp_path) if c.split()[2] not in ("8000", "8001", "8501")] == ["8110"] * 2
     assert "[image-build] base: 8110" in failed.stderr and "[image-build] base: 8110" in result.stderr
+
+
+def test_candidate_that_is_the_only_match_is_no_base(tmp_path):
+    # Digits only, so that it ranks as the newest by its last field.
+    guests = _cluster(**{"8111": _guest("pve", "ib-209911080000-9123456789012345", template=1,
+                                        description="image-candidate=docker-host-abc1234-209911080000")})
+    env, recipe = _pve_env(tmp_path, guests, BASE_PROXMOX="ib-*")
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert "no template on node pve matches 'ib-*'" in result.stderr
+    assert _clones(tmp_path) == []
 
 
 def test_accept_names_both_copies(tmp_path):
@@ -1130,9 +1159,12 @@ def test_accept_names_both_copies(tmp_path):
                  for v, g in _state(tmp_path / sub).items()}
         row = _build_log(tmp_path / sub).read_text().splitlines()[1].split("\t")[1:]
         return state, result.stdout, [x.replace(name, "<name>") for x in row]
-    assert published("on", proven) == published("off", plain)
-    state = _state(tmp_path / "on")
-    assert state["8000"]["description"] == state["8500"]["description"] == f"image={_image_name(proven)}"
+    on, off = published("on", proven), published("off", plain)
+    # The one difference: a proven image also names the run that built it.
+    for vmid in ("8000", "8500"):
+        assert on[0][vmid].pop("description") == f"image=<name> image-run={_build_run(proven)}"
+        assert off[0][vmid].pop("description") == "image=<name>"
+    assert on == off
 
     # The name on the build node, which a base selection reads, comes last, and
     # only after both copies have been proven.
@@ -1152,7 +1184,7 @@ def test_reject_keeps_and_names_both_copies(tmp_path):
     for vmid in ("8000", "8500"):
         assert state[vmid]["template"] == 1
         assert state[vmid]["name"] == _build_run(result)
-        assert state[vmid]["description"] == f"image-failed={_image_name(result)}"
+        assert state[vmid]["description"] == _mark(result, "image-failed")
     assert set(state) == {*_cluster(), "8000", "8500"}
     assert _delete_lines(result) == [("pve-host.invalid", "8000"), ("pve2-host.invalid", "8500")]
     assert not _build_log(tmp_path).exists()
@@ -1167,7 +1199,7 @@ def test_reject_before_the_copy_names_one(tmp_path):
     assert "build key present" in result.stderr
     state = _state(tmp_path)
     assert set(state) == {*_cluster(), "8000"}
-    assert state["8000"]["description"] == f"image-failed={_image_name(result)}"
+    assert state["8000"]["description"] == _mark(result, "image-failed")
     assert _delete_lines(result) == [("pve-host.invalid", "8000")]
     # The replica node was not asked for anything, so it need not answer.
     assert _pve_cmds(tmp_path, "pve2") == []
@@ -1180,8 +1212,8 @@ def test_reject_after_a_failed_copy_names_what_there_is(tmp_path):
     assert result.returncode == 1, result.stderr
     assert "FAILED during copy image" in result.stderr
     assert _delete_lines(result) == [("pve-host.invalid", "8000")]
-    assert "the copy to pve2 was not finished; a guest 8500" in result.stderr, result.stderr
-    assert _state(tmp_path)["8000"]["description"] == f"image-failed={_image_name(result)}"
+    assert f"a guest 8500 there with image-run={_build_run(result)} in its description" in result.stderr, result.stderr
+    assert _state(tmp_path)["8000"]["description"] == _mark(result, "image-failed")
 
 
 def test_reject_takes_the_name_back_after_half_an_accept(tmp_path):
@@ -1194,23 +1226,71 @@ def test_reject_takes_the_name_back_after_half_an_accept(tmp_path):
     state = _state(tmp_path)
     for vmid in ("8000", "8500"):
         assert state[vmid]["name"] == _build_run(result), vmid
-        assert state[vmid]["description"] == f"image-failed={_image_name(result)}", vmid
+        assert state[vmid]["description"] == _mark(result, "image-failed"), vmid
 
 
-def test_reject_never_touches_a_vmid_that_changed_hands(tmp_path):
+# Another run of the same recipe and commit, started in the same minute, gives
+# its image the same name.
+OTHER_IMAGE_RUN = "ib-209912310000-0123456789abcdef"
+SAME_NAME = {
+    "candidate": _guest("pve", OTHER_IMAGE_RUN, template=1,
+                        description=f"image-candidate=<image> image-run={OTHER_IMAGE_RUN}"),
+    "accepted": _guest("pve", "<image>", template=1, description=f"image=<image> image-run={OTHER_IMAGE_RUN}"),
+}
+
+
+@pytest.mark.parametrize("fails_on", ["pve", ""], ids=["reject", "accept"])
+@pytest.mark.parametrize("other", sorted(SAME_NAME))
+def test_another_runs_image_of_the_same_name_is_left_alone(tmp_path, other, fails_on):
+    # It took this build's VMID while the proof ran. A proof that fails must
+    # not reject it, and one that passes must not accept it.
     env, recipe = _proof_env(tmp_path)
-    env.update(FAKE_PVE_TAKEOVER=f"image-proof|{json.dumps(OTHER_IMAGE)}", FAKE_PROOF_FAILS_ON="pve")
+    env.update(FAKE_PVE_TAKEOVER=f"image-proof|{json.dumps(SAME_NAME[other])}", FAKE_PROOF_FAILS_ON=fails_on)
     result = _build(env, recipe, "proxmox")
-    assert result.returncode == 1, result.stderr
-    assert _state(tmp_path)["8000"] == OTHER_IMAGE
+    assert result.returncode == 1 and result.stdout == "", result.stderr
+    theirs = json.loads(json.dumps(SAME_NAME[other]).replace("<image>", _image_name(result)))
+    assert _state(tmp_path)["8000"] == theirs
     # No advice to delete another build's image.
     assert _delete_lines(result) == []
     assert "could not mark image" in result.stderr
 
 
+@pytest.mark.parametrize("other", sorted(SAME_NAME))
+def test_another_runs_image_at_the_replica_vmid_is_left_alone(tmp_path, other):
+    env, recipe = _proof_env(tmp_path)
+    guest = json.dumps(dict(SAME_NAME[other], node="pve2"))
+    env.update(FAKE_PVE_TAKEOVER=f"image-proof|{guest}", FAKE_PVE_TAKEOVER_VMID="8500")
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1 and result.stdout == "", result.stderr
+    assert "FAILED during copy image" in result.stderr
+    assert _state(tmp_path)["8500"] == json.loads(guest.replace("<image>", _image_name(result)))
+    # This build's own copy is still marked.
+    assert _state(tmp_path)["8000"]["description"] == _mark(result, "image-failed")
+    assert _delete_lines(result) == [("pve-host.invalid", "8000")]
+
+
+@pytest.mark.parametrize("node, vmid", [("pve2", "8500"), ("pve", "8000")])
+def test_accept_that_lost_its_reply_is_rejected_on_both_nodes(tmp_path, node, vmid):
+    # The node gave the copy its final name, but the connection dropped before
+    # the build heard of it. The build fails, so the name has to go again.
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PVE_LOST_REPLY"] = f"{node} qm set {vmid} --name example-"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1 and result.stdout == "", result.stderr
+    assert "FAILED during accept image" in result.stderr
+    renamed = [(n, w[2]) for n, w in _rows(tmp_path) if w[:2] == ["qm", "set"] and _image_name(result) in w]
+    assert renamed[-1] == (node, vmid)
+    state = _state(tmp_path)
+    for v in ("8000", "8500"):
+        assert state[v]["name"] == _build_run(result), v
+        assert state[v]["description"] == _mark(result, "image-failed"), v
+    assert _delete_lines(result) == [("pve-host.invalid", "8000"), ("pve2-host.invalid", "8500")]
+    assert not _build_log(tmp_path).exists()
+
+
 @pytest.mark.parametrize("extra", [
     {"FAKE_PVE_TEMPLATE_RC": "255"},                                      # converted, but reported as failed
-    {"FAKE_PVE_FAIL": "pve qm set 8000 --description image-candidate="},  # converted, not marked yet
+    {"FAKE_PVE_FAIL": "pve qm set 8000 --description 'image-candidate="},  # converted, not marked yet
 ], ids=["reported-failure", "unmarked"])
 def test_reject_marks_a_template_that_still_has_its_build_tags(tmp_path, extra):
     env, recipe = _proof_env(tmp_path)
@@ -1218,7 +1298,7 @@ def test_reject_marks_a_template_that_still_has_its_build_tags(tmp_path, extra):
     result = _build(env, recipe, "proxmox")
     assert result.returncode == 1, result.stderr
     assert "FAILED during save image" in result.stderr
-    assert _state(tmp_path)["8000"]["description"] == f"image-failed={_image_name(result)}"
+    assert _state(tmp_path)["8000"]["description"] == _mark(result, "image-failed")
     assert _delete_lines(result) == [("pve-host.invalid", "8000")]
 
 
@@ -1303,8 +1383,8 @@ def test_proof_dry_run_touches_nothing(tmp_path):
     result = _build(env, "--dry-run", recipe, "proxmox")
     assert result.returncode == 0, result.stderr
     assert _pve_cmds(tmp_path) == [] and _ssh_calls(tmp_path) == []
-    for printed in ("--description image-candidate=example-lab-linux-", "proof (verify) of pve:8000",
-                    "proof (boot) of pve2:8500", "--description image=example-lab-linux-"):
+    for printed in ("--description 'image-candidate=example-lab-linux-", "proof (verify) of pve:8000",
+                    "proof (boot) of pve2:8500", "--description 'image=example-lab-linux-"):
         assert printed in result.stderr, printed
     assert _yaml(result) == "template_locations: {pve: 8000, pve2: 8500}"
 

@@ -7,11 +7,14 @@
 #
 # With a proof (PROOF in the recipe), the template is a candidate at first: it
 # keeps the run ID as its name, which backend_resolve_base never picks, and its
-# description is "image-candidate=<image-name>". A proof VM is a full clone of
-# it, in the build block like a build VM, on the node that holds the copy being
-# proven. backend_accept gives both copies the image's name; backend_reject
-# describes each as "image-failed=<image-name>" and leaves the run ID as its
-# name.
+# description is "image-candidate=<image-name> image-run=<run-id>", with the ID
+# of the run that built it. A proof VM is a full clone of it, in the build block
+# like a build VM, on the node that holds the copy being proven. backend_accept
+# gives both copies the image's name and describes them as "image=<image-name>
+# image-run=<run-id>"; backend_reject describes each as
+# "image-failed=<image-name> image-run=<run-id>" and leaves the run ID as its
+# name. Both match the run, not only the image: two builds of one commit that
+# start in the same minute give their images the same name.
 #
 # VMIDs: a build VM is V in 8000-8499 on $PVE_NODE, and its replica is V+500
 # (8500-8999) on $PVE_REPLICA_NODE; V is the lowest value with both halves
@@ -442,6 +445,11 @@ _pve_owned_step() {
   _pve_locked "$1" "$script"$'\n'"$2"
 }
 
+# The condition that a guest's description has the word $1.
+_pve_has_word() {
+  printf 'printf "%%s\\n" "$w" | grep -qxF %s' "$1"
+}
+
 # The condition that a guest is a template.
 _PVE_IS_TEMPLATE='printf "%s\n" "$c" | grep -qx "template: 1"'
 
@@ -643,7 +651,7 @@ qm template $v' >&2 || rc=$?
   if [ "$CANDIDATE" = 1 ]; then
     _pve_set_owned
     _pve_image_step "$vmid" "$_PVE_OWNED && $_PVE_IS_TEMPLATE" "is not the template this build made" \
-      "qm set \$v --description image-candidate=$name" >&2
+      "qm set \$v --description 'image-candidate=$name image-run=$RUN_ID'" >&2
     IMAGE_ID="$PVE_NODE:$vmid"
     return 0
   fi
@@ -677,13 +685,14 @@ backend_replicate() {
 # The build node last: its names are what backend_resolve_base reads, so a
 # build that stops in between has published nothing.
 backend_accept() {
-  local name="$1" replica=$((_PVE_CANDIDATE + _PVE_REPLICA_OFFSET)) marked change
-  marked='printf "%s\n" "$w" | grep -qxF image-candidate='"$name"
-  change="qm set \$v --name $name --description image=$name"
+  local name="$1" replica=$((_PVE_CANDIDATE + _PVE_REPLICA_OFFSET)) ours why change
+  ours="$(_pve_has_word "image-candidate=$name") && $(_pve_has_word "image-run=$_PVE_CANDIDATE_RUN")"
+  why="is not the candidate for $name that run $_PVE_CANDIDATE_RUN built"
+  change="qm set \$v --name $name --description 'image=$name image-run=$_PVE_CANDIDATE_RUN'"
   _pve_use_node replica
-  _pve_image_step "$replica" "$marked" "is not the candidate for $name" "$change" >&2
+  _pve_image_step "$replica" "$ours" "$why" "$change" >&2
   _pve_use_node build
-  _pve_image_step "$_PVE_CANDIDATE" "$marked" "is not the candidate for $name" "$change" >&2
+  _pve_image_step "$_PVE_CANDIDATE" "$ours" "$why" "$change" >&2
   IMAGE_ID="$PVE_NODE:$_PVE_CANDIDATE,$PVE_REPLICA_NODE:$replica"
 }
 
@@ -699,7 +708,8 @@ backend_reject() {
   if [ "$_PVE_COPY_BEGUN" = 1 ]; then
     sides+=(replica)
   fi
-  ours='{ printf "%s\n" "$w" | grep -qxF -e image-candidate='"$name"' -e image='"$name"'; } || { printf "%s\n" "$w" | grep -qxF image-build='"$_PVE_CANDIDATE_RUN && $_PVE_IS_TEMPLATE; }"
+  ours="{ $(_pve_has_word "image-run=$_PVE_CANDIDATE_RUN") && { $(_pve_has_word "image-candidate=$name") || $(_pve_has_word "image=$name"); }; }"
+  ours+=" || { $(_pve_has_word "image-build=$_PVE_CANDIDATE_RUN") && $_PVE_IS_TEMPLATE; }"
   for side in "${sides[@]}"; do
     _pve_use_node "$side"
     vmid="$_PVE_CANDIDATE"
@@ -707,15 +717,15 @@ backend_reject() {
       vmid=$((vmid + _PVE_REPLICA_OFFSET))
     fi
     rc=0
-    _pve_image_step "$vmid" "$ours" "is not a copy of $name" \
-      "qm set \$v --name $_PVE_CANDIDATE_RUN --description image-failed=$name" >&2 || rc=$?
+    _pve_image_step "$vmid" "$ours" "is not a copy of $name that run $_PVE_CANDIDATE_RUN built" \
+      "qm set \$v --name $_PVE_CANDIDATE_RUN --description 'image-failed=$name image-run=$_PVE_CANDIDATE_RUN'" >&2 || rc=$?
     case "$rc" in
       0)
         echo "proxmox: $name failed during $step. Its template $vmid on $(_pve_here NODE) is kept; to delete it:" >&2
         echo "  ssh root@$(_pve_here HOST) qm destroy $vmid --purge" >&2 ;;
       5)
         if [ "$side" = replica ]; then
-          echo "proxmox: the copy to $PVE_REPLICA_NODE was not finished; a guest $vmid that appears there later is what is left of it" >&2
+          echo "proxmox: the copy to $PVE_REPLICA_NODE was not finished. If the restore still completes, it leaves a guest $vmid there with image-run=$_PVE_CANDIDATE_RUN in its description: delete it" >&2
         fi ;;
       *)
         echo "proxmox: could not mark VM $vmid on $(_pve_here NODE) as failed (exit $rc); check whose it is before you delete it" >&2

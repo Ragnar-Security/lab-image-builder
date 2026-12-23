@@ -384,18 +384,20 @@ not start it, so an image whose sshd is broken fails with `no stable SSH`.
 **A saved image is a candidate until then.** No build picks a candidate, or an
 image that failed, as its base. On Proxmox it keeps its run ID (`ib-...`) as
 its name, which `BASE_PROXMOX` never matches, and its description is
-`image-candidate=<image-name>`.
+`image-candidate=<image-name> image-run=<run-id>`. The run ID is that of the
+build. The proof's outcome is written only to a template of the same run, not
+to one that merely has the same image name.
 
 **What a failed proof leaves.** The build exits 1 and names the step, for
 example `FAILED during proof of pve:8000: leftovers`. The proof VM is
 destroyed. Nothing is logged, written to the catalog directory or printed on
 stdout. The image is kept so that you can look at it: each copy is marked as
-failed (`image-failed=<image-name>` in the description on Proxmox), and the
-command that deletes it is printed. Delete it when you are done with it: on
-Proxmox it holds its VMIDs until then. The same happens when a signal stops
-the build at any point from the save to the acceptance. After a `kill -9`,
-`--reap` removes an expired proof VM as it does a build VM, on either node,
-and a candidate stays behind to be deleted by hand.
+failed (`image-failed=<image-name> image-run=<run-id>` in the description on
+Proxmox), and the command that deletes it is printed. Delete it when you are
+done with it: on Proxmox it holds its VMIDs until then. The same happens when
+a signal stops the build at any point from the save to the acceptance. After a
+`kill -9`, `--reap` removes an expired proof VM as it does a build VM, on
+either node, and a candidate stays behind to be deleted by hand.
 
 **When to set `PROOF_SCRIPT`.** The proof script runs in a sealed image that
 has just booted. Give it a script of its own when `VERIFY`
@@ -628,7 +630,7 @@ What the saved image carries depends on the backend:
 
 | Backend | The saved image carries |
 |---|---|
-| Proxmox | The description is replaced by `image=<image-name>` and nothing else: no build tags, no recipe or commit tag. The replica copy has the same description. With `PROOF`, it is `image-candidate=<image-name>` until the proof passes and `image-failed=<image-name>` if it does not. |
+| Proxmox | The description is replaced by `image=<image-name>` and nothing else: no build tags, no recipe or commit tag. The replica copy has the same description. With `PROOF`, it is `image-candidate=<image-name>` until the proof passes, then `image=<image-name>`, or `image-failed=<image-name>` if it fails, and always a second word, `image-run=<run-id>`, with the ID of the build's run. |
 | AWS | The AMI and its snapshots carry `image-build-recipe` and `image-build-commit` tags. |
 | GCP | The image carries `image-build-recipe` and `image-build-commit` labels, and a description naming the recipe, commit and run ID. |
 | Azure | The gallery image version carries `image-build-recipe` and `image-build-commit` tags. |

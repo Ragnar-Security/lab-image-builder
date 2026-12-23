@@ -11,6 +11,10 @@
 # through the core's mutate/query helpers, so a dry run must leave no
 # fake-cloud line in CALL_LOG (FAKE_MIDFAIL's step is the one exception).
 #
+# The proof functions keep what the core handed them next to $CALL_LOG:
+# .open.<run_id> (the open script) and .pub.<run_id> (the public key).
+#   FAKE_REPLICA=1           backend_replicate makes a second copy.
+#
 # Config: FAKE_REGION (logged by backend_check_config as region=<value>).
 BACKEND_CONFIG_PREFIX=FAKE_
 
@@ -53,6 +57,13 @@ backend_start() {
   BUILD_VM_ID="vm-$1"
   mutate fake-cloud start "$1" "$2" "image-build=$RUN_ID" "image-build-expires=$BUILD_EXPIRES_UTC"
   _midfail backend_start
+  _fake_ssh_access "$1"
+}
+
+# What the core needs to reach the VM of run $1. The fake ssh reads whose VM
+# answers from $CALL_LOG.vm-run.
+_fake_ssh_access() {
+  printf '%s\n' "$1" > "$CALL_LOG.vm-run"
   BUILD_SSH_HOST=192.0.2.10
   if [ "$OS_FAMILY" = windows ]; then
     BUILD_SSH_USER=Administrator
@@ -65,11 +76,47 @@ backend_start() {
 backend_save() {
   _fake backend_save "$@" || return
   _midfail backend_save
-  mutate fake-cloud save "$BUILD_VM_ID" "$1"
+  if [ "${CANDIDATE:-0}" = 1 ]; then
+    mutate fake-cloud save "$BUILD_VM_ID" "$1" candidate
+  else
+    mutate fake-cloud save "$BUILD_VM_ID" "$1"
+  fi
   IMAGE_ID="img-$1"
   if [ "${FAKE_SAVE_CONSUMES_VM:-}" = 1 ]; then
     BUILD_VM_ID=""
   fi
+}
+
+backend_prove_start() {
+  _fake backend_prove_start "$@" "expires=$BUILD_EXPIRES_UTC" || return
+  cp "$3" "$CALL_LOG.pub.$1"
+  cp "$4" "$CALL_LOG.open.$1"
+  BUILD_VM_ID="vm-$1"
+  mutate fake-cloud prove "$1" "$2" "image-build=$RUN_ID" "image-build-expires=$BUILD_EXPIRES_UTC"
+  _midfail backend_prove_start
+  _fake_ssh_access "$1"
+}
+
+backend_replicate() {
+  _fake backend_replicate || return
+  _midfail backend_replicate
+  mutate fake-cloud replicate "$IMAGE_ID"
+  if [ "${FAKE_REPLICA:-}" = 1 ]; then
+    REPLICA_REF="replica-of-$IMAGE_ID"
+  fi
+}
+
+backend_accept() {
+  _fake backend_accept "$@" || return
+  _midfail backend_accept
+  mutate fake-cloud accept "$1"
+  IMAGE_ID="proven-img-$1"
+}
+
+backend_reject() {
+  _fake backend_reject "$@" || return
+  mutate fake-cloud reject "$1"
+  echo "fake: delete it with: fake-cloud delete $1" >&2
 }
 
 backend_destroy() {

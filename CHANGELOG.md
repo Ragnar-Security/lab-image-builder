@@ -126,9 +126,24 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   receiver's own check. Every seal, with or without the key, removes a
   leftover values file and fails if one survives. See "Per-deployment
   values" in `README.md`.
+- Optional recipe key `PROOF=verify|boot` (default `off`): an image counts as
+  built only once a copy of it has booted and passed. After the save, the
+  build starts a second VM from the saved image. It fails the image if the
+  copy carries the build's payload, its SSH key or a deployment's values, has
+  SSH on without `KEEP_SSH=yes`, does not answer over SSH, or shares a host
+  key with the build VM. `verify` then runs the recipe's verify script in the
+  copy, or the one `PROOF_SCRIPT` names. On Proxmox the replica is booted as
+  well. Until it passes, the image is a candidate that no build takes as its
+  base; one that fails is kept, marked as failed, and named with the command
+  that deletes it. Proxmox only so far: the other backends refuse the key
+  before anything starts. Recipes without it build as before. See "Proof: boot
+  the saved image" in `scripts/image_build/README.md`.
 
 ### Changed
 
+- `--reap proxmox` also covers the replica node, where the proof of a replica
+  runs. If a backend can list only some of its leftovers (one node does not
+  answer), `--reap` now destroys those and exits 1; before, it destroyed none.
 - Run IDs carry 16 random hex digits instead of 4 (`ib-<yyyymmddhhmm>-<16
   hex>`). The Proxmox, AWS and GCP reaps still accept the 4-hex IDs of builds
   started before the change.

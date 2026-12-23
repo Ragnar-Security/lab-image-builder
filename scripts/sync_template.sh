@@ -35,6 +35,11 @@
 # run to offer. Run by a program (stdin is not a terminal), it never asks and
 # never reuses a backup, and it removes its own on every exit.
 #
+# SYNC_TEMPLATE_CANDIDATE=1 (environment): the template has yet to be tested.
+# The closing templates.yaml lines are left out, so that nobody puts the copy
+# to use before it is. The image builder sets it while an image awaits its
+# proof.
+#
 
 set -euo pipefail
 
@@ -391,9 +396,11 @@ echo "  Type:         $VM_TYPE"
 echo "  Source:        VMID $SOURCE_VMID on $SOURCE_NODE"
 echo "  New template:  VMID $NEW_VMID on $TARGET_NODE (storage: $TARGET_STORAGE)"
 echo ""
-echo "Update your templates.yaml with:"
-echo ""
-echo "        template_locations:"
-echo "          ${SOURCE_NODE}: ${SOURCE_VMID}"
-echo "          ${TARGET_NODE}: ${NEW_VMID}"
-echo ""
+if [ "${SYNC_TEMPLATE_CANDIDATE:-}" != 1 ]; then
+    echo "Update your templates.yaml with:"
+    echo ""
+    echo "        template_locations:"
+    echo "          ${SOURCE_NODE}: ${SOURCE_VMID}"
+    echo "          ${TARGET_NODE}: ${NEW_VMID}"
+    echo ""
+fi

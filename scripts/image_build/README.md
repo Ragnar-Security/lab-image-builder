@@ -41,6 +41,10 @@ build_image.sh --reap <backend> [--dry-run]
 10. If requested, write a pending catalog image entry.
 11. Destroy the build VM and print the `templates.yaml` lines.
 
+With `PROOF=verify` or `PROOF=boot` in the recipe, the build VM is destroyed
+right after the save, and a copy of the saved image must boot and pass before
+steps 9 to 11: see "Proof: boot the saved image".
+
 A trap destroys the build VM on every exit, including an error, Ctrl-C,
 SIGTERM and SIGHUP, in any phase (start, SSH wait, upload, setup, verify,
 seal, save), and then removes the run's temporary directory (the build key
@@ -111,8 +115,8 @@ reaped). Everything else, including every `DRY-RUN:` line, goes to stderr.
 | Exit | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a malformed `AWS_INSTANCE_TYPE`, a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
-| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`), a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an invalid image name, a config that sets a recipe key, or a config the backend's `backend_check_config` rejects. |
+| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a malformed `AWS_INSTANCE_TYPE`, a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
+| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an invalid image name, a config that sets a recipe key, or a config the backend's `backend_check_config` rejects. |
 | 129, 130, 143 | Hung up (HUP), interrupted (INT) or terminated (TERM); the trap still ran |
 
 ### Image names and the build log
@@ -188,14 +192,14 @@ recipe sets those.
 
 | Backend | Key | Meaning |
 |---|---|---|
-| Proxmox | `PVE_HOST` | Address of the build node. Reached as root over SSH, key auth. Also the jump host to the build VM. |
+| Proxmox | `PVE_HOST` | Address of the build node. Reached as root over SSH, key auth. Also the jump host to every build and proof VM, on either node, so it needs an address in the build network. |
 | Proxmox | `PVE_NODE` | Node that runs the build VM: your cluster's node name. Lowercase letters, digits and `-` only, as `templates.yaml` takes it; checked before the build. Set it explicitly: `build_image.sh` has built-in fallbacks (`pve`, `pve2`) that match no real cluster. |
 | Proxmox | `PVE_REPLICA_NODE` | Node that receives the template copy: your cluster's second node name. Same rule as `PVE_NODE`; set it explicitly. |
 | Proxmox | `PVE_REPLICA_HOST` | Address of the replica node. |
 | Proxmox | `PVE_STORAGE` | Storage for the build VM's disk on `PVE_NODE`. |
 | Proxmox | `PVE_REPLICA_STORAGE` | Storage for the replica template. |
-| Proxmox | `PVE_BUILD_BRIDGE` | Bridge of the provisioning network (has internet). |
-| Proxmox | `PVE_BUILD_VLAN` | VLAN tag of that network, 1-4094. |
+| Proxmox | `PVE_BUILD_BRIDGE` | Bridge of the provisioning network (has internet). For a recipe with `PROOF`, it must exist on `PVE_REPLICA_NODE` too. |
+| Proxmox | `PVE_BUILD_VLAN` | VLAN tag of that network, 1-4094. For a recipe with `PROOF`, the network between the nodes must carry it to both, so that a VM on `PVE_REPLICA_NODE` gets an address and `PVE_HOST` reaches it. `PVE_REPLICA_NODE` itself needs no address on it. |
 | AWS | `AWS_BUILD_REGION` | Region. Every call names it; a profile default never decides. |
 | AWS | `AWS_BUILD_SUBNET_ID` | A public subnet in the build VPC, not the lab VPC. |
 | AWS | `AWS_BUILD_SG_ID` | Security group that admits SSH from the build host only. |
@@ -263,6 +267,8 @@ Values arrive exactly as written, spaces, quotes and globs included.
 | `GCP_IMAGE_FAMILY` | no | Family the new GCP image joins (default `IMAGE_PREFIX`). |
 | `PAYLOAD_EXCLUDE` | no | Space-separated `tar --exclude` globs applied to the payload. |
 | `LAB_VALUES` | no | `yes` or `no` (default `no`). `yes` installs the per-deployment values receiver before setup and has the seal check it; see "Per-deployment values" in the top-level `README.md`. |
+| `PROOF` | no | `verify`, `boot` or `off` (default `off`). Boots a copy of the saved image before the build counts as done. Proxmox only so far. See "Proof: boot the saved image". |
+| `PROOF_SCRIPT` | no | Script that `PROOF=verify` runs in the copy, relative to `PAYLOAD_DIR` (default: the `VERIFY` script). Allowed only with `PROOF=verify`. |
 
 All of the keys marked "yes" must be set for every backend, even one you are
 not building on; the unused keys are just not read. The recipe must set the
@@ -272,10 +278,10 @@ The `*_DISK_GB` overrides exist because one disk size cannot fit every
 platform's base: Proxmox requires `DISK_GB` to equal its template
 (`base-ws2022` is 40 GB) while GCP and Azure refuse a disk smaller than their
 image. Proxmox ignores all three.
-`SETUP` and `VERIFY` may use only letters, digits, space and `._+-/`, with no
-`..` component, and the files must exist. `SETUP_PASSES`, `DISK_GB`,
-`PVE_MEMORY_MB`, `PVE_CORES` and any `*_DISK_GB` that is set must be positive
-integers.
+`SETUP`, `VERIFY` and `PROOF_SCRIPT` may use only letters, digits, space and
+`._+-/`, with no `..` component, and the files must exist. `SETUP_PASSES`,
+`DISK_GB`, `PVE_MEMORY_MB`, `PVE_CORES` and any `*_DISK_GB` that is set must
+be positive integers.
 
 The payload is uploaded to `/tmp/image-build` on Linux and `C:\image-build` on
 Windows. Setup and verify run as root (Linux, through `sudo`) or in PowerShell
@@ -330,6 +336,93 @@ logged (`payload upload: ... lost its SSH connection (exit 255); retrying in
 10s`). An exit 255 during setup still means "the VM rebooted, or the build
 fails"; verify and seal fail on any non-zero exit. Linux builds take the same
 path: it costs them two extra probes (20 seconds) per wait and nothing else.
+
+## Proof: boot the saved image
+
+Verify runs in the build VM, before the seal, the save and the first boot of
+a copy. An image can pass it and still not work: a service that was started
+but never enabled, a file under `/tmp`, a disk that does not boot. A recipe
+that sets `PROOF` has a copy of the saved image tested as well.
+
+| `PROOF` | What is tested in the copy |
+|---|---|
+| `off` (default) | Nothing; the build is exactly what it was without the key. |
+| `boot` | It boots, carries nothing left over from the build, and has SSH host keys of its own. |
+| `verify` | The same, and then the payload is uploaded again and `PROOF_SCRIPT` (by default the `VERIFY` script) must exit 0. |
+
+Setup never runs in a proof: it would repair what the proof is there to find.
+
+**The order.** After the save, the build:
+
+1. destroys the build VM (on Proxmox, it became the template), so only one VM
+   exists at a time;
+2. starts a proof VM from the saved image, with a run ID, an expiry and an SSH
+   key of its own;
+3. has a guest script (`proof_open_linux.sh` or `proof_open_windows.ps1`) run
+   in it before anyone can log in. The script first writes down what the image
+   should not have carried, then lets the proof's key in, and turns SSH on
+   unless the recipe set `KEEP_SSH=yes`;
+4. waits for SSH, and fails the proof on any finding of the script:
+   - `build payload present`: `/tmp/image-build` or `C:\image-build`;
+   - `build key present`: the build's SSH key, whatever its comment, in an
+     `authorized_keys` file of root or any user, or in Windows'
+     `administrators_authorized_keys`;
+   - `deployment values present`: a `deployment.json` of the per-deployment
+     values receiver;
+   - `ssh is on`: SSH running or enabled, unless `KEEP_SSH=yes`;
+5. fails the proof if the copy has an SSH host key that the build VM or an
+   earlier copy had;
+6. with `PROOF=verify`, uploads the payload and runs the script;
+7. destroys the proof VM. On Proxmox it then copies the template to the replica
+   node and does steps 2 to 5 and 7 there with that copy, because it was made
+   by a backup and a restore and may fail on its own;
+8. accepts the image. Only now is it logged, offered as a catalog entry and
+   printed.
+
+With `KEEP_SSH=yes` the image has to bring SSH up by itself; the proof does
+not start it, so an image whose sshd is broken fails with `no stable SSH`.
+
+**A saved image is a candidate until then.** No build picks a candidate, or an
+image that failed, as its base. On Proxmox it keeps its run ID (`ib-...`) as
+its name, which `BASE_PROXMOX` never matches, and its description is
+`image-candidate=<image-name> image-run=<run-id>`. The run ID is that of the
+build. The proof's outcome is written only to a template of the same run, not
+to one that merely has the same image name.
+
+**What a failed proof leaves.** The build exits 1 and names the step, for
+example `FAILED during proof of pve:8000: leftovers`. The proof VM is
+destroyed. Nothing is logged, written to the catalog directory or printed on
+stdout. The image is kept so that you can look at it: each copy is marked as
+failed (`image-failed=<image-name> image-run=<run-id>` in the description on
+Proxmox), and the command that deletes it is printed. Delete it when you are
+done with it: on Proxmox it holds its VMIDs until then. The same happens when
+a signal stops the build at any point from the save to the acceptance. After a
+`kill -9`, `--reap` removes an expired proof VM as it does a build VM, on
+either node, and a candidate stays behind to be deleted by hand.
+
+**When to set `PROOF_SCRIPT`.** The proof script runs in a sealed image that
+has just booted. Give it a script of its own when `VERIFY`
+
+- can only run once, or changes what it checks;
+- needs something the seal removes, or something setup left in `/tmp`;
+- expects services to be up already. The builder waits for SSH only, so a
+  proof script must itself wait, with a limit, for what the lab starts at
+  boot.
+
+**When to leave `PROOF=off`.** An image that gives itself a fixed address at
+its first boot cannot be proven: the proof VM runs on the shared build
+network, where the builder would not find it and the address may be taken. The
+build network has internet access, so a proof does not show that a lab works
+without it either.
+
+A proof adds one start of the image, and on Proxmox one per node, each a full
+clone, to the build's time. `IMAGE_BUILD_SSH_WAIT_SECONDS` bounds each wait
+for SSH, and every VM has the whole `IMAGE_BUILD_TTL_MINUTES` before it
+expires.
+
+A backend must know how to prove an image. Proxmox does; AWS, GCP and Azure
+refuse a recipe with `PROOF=verify` or `boot` (exit 2, before anything
+starts).
 
 ## Host SSH: `KEEP_SSH`
 
@@ -487,14 +580,27 @@ Two optional parts, used by Azure only so far:
 | `BACKEND_RECIPE_KEYS` | Space-separated recipe keys (each one of the core's optional keys) this backend requires. A build whose recipe lacks one stops with exit 2. Azure sets `AZURE_VM_SIZE`. |
 | `backend_reboot` | Reboot the build VM when a setup pass exits 100, instead of the core's in-guest reboot command. The core then waits for a new boot ID over SSH as always. |
 
+Four more make a proof possible. A backend without the first three refuses a
+recipe that sets `PROOF`:
+
+| For a proof | Job |
+|---|---|
+| `backend_prove_start <run_id> <image_ref> <pubkey_file> <open_script_file>` | Start a VM from the saved image, have the open script run in it as root or SYSTEM, and set what `backend_start` sets. The script's arguments are already filled in. |
+| `backend_accept <image_name>` | Make the candidate an image that other builds may use, and set the final `IMAGE_ID`. |
+| `backend_reject <image_name> <step>` | Mark it as failed and print the command that deletes it on stderr. Runs in the exit trap; must succeed when nothing was saved. |
+| `backend_replicate` | Optional: copy the candidate and set `REPLICA_REF`. The copy then gets a boot proof. |
+
+`CANDIDATE` is `1` before `backend_save` when the recipe sets `PROOF`: the
+image must then be saved in a form no `backend_resolve_base` picks.
+
 Every function runs with `errexit` in force. A step that may fail must be
 guarded inside the backend. Backends reach a platform only through two
 helpers: `mutate` for anything that creates, changes or deletes, and `query`
 for reads. That is what makes `--dry-run` safe. `backend_start`,
-`backend_save` and `backend_reboot` store a read's output with
-`capture <name> query ...`, not `name="$(query ...)"`: bash handles a signal
-only after a `$(...)` has finished, so a read that hangs would keep the build
-VM alive.
+`backend_save`, `backend_reboot` and the proof functions store a read's output
+with `capture <name> query ...`, not `name="$(query ...)"`: bash handles a
+signal only after a `$(...)` has finished, so a read that hangs would keep the
+build VM alive.
 
 A backend may read these variables the core sets: `RUN_ID`,
 `BUILD_EXPIRES_UTC` (`yyyymmddhhmm`, UTC), `IMAGE_NAME`,
@@ -516,7 +622,7 @@ Where they go, per backend; everything else a build creates is removed with that
 
 | Backend | Tagged ownership unit |
 |---|---|
-| Proxmox | The build VM's description, as two space-separated words. |
+| Proxmox | The build or proof VM's description, as two space-separated words. |
 | AWS | The instance and its volumes. |
 | GCP | The instance (labels); its boot disk is deleted with it and carries none. |
 | Azure | The build's own resource group (which holds the VM, NIC, public IP and disk). The group carries four tags, see "Azure"; the VM in it carries `image-build` and `image-build-expires`. |
@@ -525,7 +631,7 @@ What the saved image carries depends on the backend:
 
 | Backend | The saved image carries |
 |---|---|
-| Proxmox | The description is replaced by `image=<image-name>` and nothing else: no build tags, no recipe or commit tag. The replica copy has the same description. |
+| Proxmox | The description is replaced by `image=<image-name>` and nothing else: no build tags, no recipe or commit tag. The replica copy has the same description. With `PROOF`, it is `image-candidate=<image-name>` until the proof passes, then `image=<image-name>`, or `image-failed=<image-name>` if it fails, and always a second word, `image-run=<run-id>`, with the ID of the build's run. |
 | AWS | The AMI and its snapshots carry `image-build-recipe` and `image-build-commit` tags. |
 | GCP | The image carries `image-build-recipe` and `image-build-commit` labels, and a description naming the recipe, commit and run ID. |
 | Azure | The gallery image version carries `image-build-recipe` and `image-build-commit` tags. |
@@ -576,8 +682,8 @@ before the delete.
     32-hex nonce (the creation token, below), and whose `image-build-expires`
     is a real UTC calendar minute (`000000000000`, `202613010000` and
     `202602300000` are refused, not read as long expired);
-  - on Proxmox, also: the VM is on `PVE_NODE`, its VMID is in `8000`-`8999`,
-    and it is not a template.
+  - on Proxmox, also: the VM is on `PVE_NODE` or `PVE_REPLICA_NODE`, its VMID
+    is in `8000`-`8999`, and it is not a template.
 
 A resource that has the tag but fails these checks is never deleted. On AWS
 and Azure, one whose `image-build-expires` is missing or malformed is reported
@@ -602,7 +708,10 @@ name, VMID below 9000). It starts the clone, injects a per-run SSH key through
 the guest agent, and reaches it over SSH through `root@PVE_HOST`. After seal,
 it shuts the VM down, renames it to the image name, turns the build VM itself
 into the template, and copies that to `PVE_REPLICA_NODE` with
-`scripts/sync_template.sh`.
+`scripts/sync_template.sh`. With `PROOF` in the recipe the rename comes last:
+a clone of the template is started and tested on `PVE_NODE`, then a clone of
+the copy on `PVE_REPLICA_NODE`, stored on `PVE_REPLICA_STORAGE`, and only then
+do both get the image's name. SSH to both goes through `root@PVE_HOST`.
 
 **Disk size.** The backend does not resize, so every Proxmox image has the
 base template's disk size. `DISK_GB` must equal it: before cloning, the build
@@ -618,6 +727,7 @@ it is exactly that many GiB, so `20.5G` never does.
 |---|---|---|
 | Build VM and template | `PVE_NODE` | `8000`-`8499` (the lowest value whose replica ID is also free) |
 | Replica | `PVE_REPLICA_NODE` | build VMID + 500, so `8500`-`8999` |
+| Proof VM | the node of the copy it is made from | as for a build VM |
 
 **Never create or clone a guest at VMID 9000 or above.** The portal's VMID
 allocator takes the cluster's highest VMID as a permanent high-water mark
@@ -628,8 +738,11 @@ allocated above it, deleting the guest does not undo that. The backend refuses a
 VMID outside its block, and `sync_template.sh`'s optional fifth argument
 (`target_vmid`) accepts only `8500`-`8999`.
 
-`--reap proxmox` lists only non-template VMs on `PVE_NODE` in `8000`-`8999`
-that meet the criteria in "What a destroy or a reap will delete". The
+`--reap proxmox` lists only non-template VMs on `PVE_NODE` and
+`PVE_REPLICA_NODE` in `8000`-`8999` that meet the criteria in "What a destroy
+or a reap will delete". A VM whose config cannot be read, because it is gone
+by then or its node does not answer, is reported and skipped; the others are
+still reaped, and the exit code is 1. The
 node-side destroy repeats the tag check before `qm stop` and again before
 `qm destroy`, and refuses a template. It treats a VM as already gone only
 when `qm config` says exactly that its config file does not exist,
@@ -648,11 +761,11 @@ build fails (exit 1) with nothing saved or logged. Raise
 
 **The VMID lock.** Each of those steps and each node-side destroy (a cleanup's
 or a reap's, from any build host) runs under `flock` on
-`/run/lock/image-build-<vmid>.lock` on `PVE_NODE`, so a reap cannot run inside
-a build step. One waits up to 10 minutes for the other, then fails and changes
-nothing. The lock files are empty; leave them in place. Builder versions
-without this lock do not take part in it, so do not mix versions on one
-cluster. A `qm` command an operator types does not take it either.
+`/run/lock/image-build-<vmid>.lock` on the VM's node, so a reap cannot run
+inside a build step. One waits up to 10 minutes for the other, then fails and
+changes nothing. The lock files are empty; leave them in place. Builder
+versions without this lock do not take part in it, so do not mix versions on
+one cluster. A `qm` command an operator types does not take it either.
 
 **When `qm template` or `qm destroy` hangs on the node.** The command that
 holds the lock has no time limit: stopped halfway, either one can leave a VM
@@ -667,7 +780,7 @@ reason. What you see:
 - any other step or destroy for that VMID fails after 10 minutes with
   `another build step or destroy held /run/lock/image-build-<vmid>.lock`.
 
-Find the holder on `PVE_NODE`, then what it runs:
+Find the holder on the node the message names, then what it runs:
 
 ```
 lslocks -o COMMAND,PID,PATH | grep image-build-<vmid>
@@ -698,7 +811,8 @@ became a template but the conversion call reported failure, setting its
 `image=<name>` description failed (it then still carries the build tags), or
 the copy to the replica failed, the build is not logged. The error message
 names the VMID: delete it with `qm destroy <vmid> --purge` on the node, or
-finish the save with the commands the error prints.
+finish the save with the commands the error prints. A build with `PROOF` marks
+such a template as failed instead, and prints the command that deletes it.
 
 **Base-template contract.** The template named by `BASE_PROXMOX` must have:
 
@@ -1308,11 +1422,11 @@ scripts/image_build/build_image.sh path/to/recipe.env aws
 expired build VMs that meet the criteria in "What a destroy or a reap will
 delete". For each one the backend re-checks the tag, then
 destroys it. It prints `destroyed <id>` for each, and exits 1 if any could not
-be destroyed. With `--dry-run`, `--reap` still runs the read-only queries for
-real, because the plan needs the real list, and prints `would destroy <id>` and
-the destroy commands instead of running them. Run `--reap <backend>
---dry-run` first, as for a build. `--reap` takes no recipe and no
-`--allow-dirty`.
+be destroyed or the list was not complete. With `--dry-run`, `--reap` still
+runs the read-only queries for real, because the plan needs the real list, and
+prints `would destroy <id>` and the destroy commands instead of running them.
+Run `--reap <backend> --dry-run` first, as for a build. `--reap` takes no
+recipe and no `--allow-dirty`.
 
 A VM stays safe from `--reap` until its expiry (default 4 hours after the
 build started), so do not reap a build you are still running.
@@ -1332,6 +1446,10 @@ ssh root@<PVE_REPLICA_HOST> qm destroy <vmid+500> --purge
 ```
 
 The image ID the build printed is `<node>:<vmid>,<replica node>:<vmid+500>`.
+Templates named `ib-...` are images that did not pass their proof, or whose
+build is still running; `qm config <vmid>` shows `image-failed=<image-name>` or
+`image-candidate=<image-name>`. Delete a candidate only when no build is
+running.
 
 **AWS.** List the snapshots first, then deregister the AMI and delete each
 snapshot:

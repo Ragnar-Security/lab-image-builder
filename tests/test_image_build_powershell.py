@@ -1564,3 +1564,148 @@ def test_seal_windows_removes_values_always_and_checks_only_with_lab_values():
         "call: Remove-LabValuesFile -Directory 'C:\\ProgramData\\LabPlayground' | ",
         "call: Assert-LabValuesInstall -Directory 'C:\\ProgramData\\LabPlayground' | if $LabValues",
     ], out
+
+
+# --- proof_open_windows.ps1: a copy of a saved image, opened for its proof -----
+# It runs as SYSTEM in the copy: it reports what the image should not have
+# carried, then lets the proof's own key in, whatever it found. Here it works
+# on a tree under tmp_path instead of C:\, with this user for Administrators
+# and sshd played by functions.
+
+PROOF_OPEN = IMAGE_BUILD / "proof_open_windows.ps1"
+PROOF_BUILD_KEY = "AAAAC3BUILD+key/0="
+PROOF_KEY = "ssh-ed25519 AAAAC3PROOF ib-202612010100-fedcba9876543210"
+PROOF_SSHD = r"""
+$global:sshd = [pscustomobject]@{ Status = '__STATUS__'; StartType = '__START__' }
+function global:Get-Service { param($Name) $global:sshd }
+function global:Set-Service { param($Name, $StartupType)
+    $global:sshd.StartType = $StartupType; "log: set $Name $StartupType keys=$(Test-Path '__KEYS__') result=$(Test-Path '__RESULT__')" }
+function global:Start-Service { param($Name) $global:sshd.Status = 'Running'; "log: start $Name" }
+"""
+
+
+def _proof_open(tmp_path: Path, leave=None, status="Stopped", start="Disabled", args=""):
+    """Run proof_open_windows.ps1 on a sealed image's tree. `leave(root)` puts
+    something into it first. Returns the result, the log of sshd changes and
+    the ACLs of what the script wrote."""
+    me = _me()
+    root = tmp_path / "c"
+    (root / "ProgramData" / "ssh").mkdir(parents=True)
+    (root / "Users" / "student").mkdir(parents=True)
+    if leave:
+        leave(root)
+    keys = root / "ProgramData" / "ssh" / "administrators_authorized_keys"
+    found = root / "ProgramData" / "image-proof" / "result.txt"
+    sshd = PROOF_SSHD
+    for name, value in (("STATUS", status), ("START", start), ("KEYS", keys), ("RESULT", found)):
+        sshd = sshd.replace(f"__{name}__", str(value))
+    script = tmp_path / "harness.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n" + ACL_DUMP + sshd +
+        # As build_image.sh wraps it: the script reaches the guest as text.
+        f"& {{\n{PROOF_OPEN.read_text()}}} -BuildKey '{PROOF_BUILD_KEY}' {args} -PublicKey '{PROOF_KEY}' -Root '{root}' -AdminSid '{me}'\n"
+        f"foreach ($p in '{keys}', '{found.parent}', '{found}') {{ \"path: $(Split-Path -Leaf $p)\"; Show-Acl $p }}\n"
+        f"'result: ' + ((Get-Content -LiteralPath '{found}') -join '|')\n"
+        f"'keys: ' + ((Get-Content -LiteralPath '{keys}') -join '|')\n", encoding="utf-8")
+    try:
+        result = subprocess.run(_powershell() + ["-File", str(script)], capture_output=True, text=True, timeout=120)
+    finally:
+        subprocess.run(["icacls", str(tmp_path), "/reset", "/T", "/C", "/Q"], capture_output=True, timeout=120)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+
+    def lines(prefix):
+        return [line[len(prefix):] for line in out.splitlines() if line.startswith(prefix)]
+    return SimpleNamespace(out=out, me=me, result=lines("result: "), keys=lines("keys: "), log=lines("log: "),
+                           acls=[l for l in out.splitlines() if l.startswith(("path: ", "protected: ", "ace: "))])
+
+
+SSHD_OPENED = ["set sshd Automatic keys=True result=True", "start sshd"]
+
+
+@requires_ntfs_acl
+def test_proof_open_clean_image_reports_ok_and_opens_ssh(tmp_path):
+    ran = _proof_open(tmp_path)
+    assert ran.result == ["ok"], ran.out
+    # The key and the result are in place before sshd is allowed to start.
+    assert ran.log == SSHD_OPENED, ran.out
+    assert ran.keys == [PROOF_KEY], ran.out
+    # sshd ignores the key file, and the result means nothing, if anyone but
+    # SYSTEM and Administrators can write them.
+    file_aces = ["protected: True", "ace: AccessAllowed S-1-5-18 0x1f01ff None",
+                 f"ace: AccessAllowed {ran.me} 0x1f01ff None"]
+    inherit = "ObjectInherit, ContainerInherit"
+    assert ran.acls == [
+        "path: administrators_authorized_keys", *file_aces,
+        "path: image-proof", "protected: True", f"ace: AccessAllowed S-1-5-18 0x1f01ff {inherit}",
+        f"ace: AccessAllowed {ran.me} 0x1f01ff {inherit}",
+        "path: result.txt", "protected: False", "ace: AccessAllowed S-1-5-18 0x1f01ff Inherited",
+        f"ace: AccessAllowed {ran.me} 0x1f01ff Inherited"], ran.out
+
+
+# What a user's authorized_keys may hold after "ssh-ed25519".
+USER_KEYS = {
+    "user-key": f"{PROOF_BUILD_KEY} ib-202612010000-0123456789abcdef",
+    "no-comment": PROOF_BUILD_KEY,
+    "other-comment": f"{PROOF_BUILD_KEY} me@laptop",
+    # Not the same key: base64 is case-sensitive.
+    "other-key": f"{PROOF_BUILD_KEY.swapcase()} student@lab",
+}
+
+
+def _windows_leftover(name: str):
+    key = f"ssh-ed25519 {PROOF_BUILD_KEY} ib-202612010000-0123456789abcdef\n"
+
+    def leave(root: Path) -> None:
+        if name == "payload":
+            (root / "image-build").mkdir()
+        elif name == "admin-key":
+            (root / "ProgramData" / "ssh" / "administrators_authorized_keys").write_text(key)
+        elif name in USER_KEYS:
+            (root / "Users" / "student" / ".ssh").mkdir()
+            (root / "Users" / "student" / ".ssh" / "authorized_keys").write_text(
+                f"# lab\nssh-ed25519 {USER_KEYS[name]}\n")
+        elif name == "values":
+            (root / "ProgramData" / "LabPlayground").mkdir()
+            (root / "ProgramData" / "LabPlayground" / "deployment.json").write_text("{}")
+    return leave
+
+
+@requires_ntfs_acl
+@pytest.mark.parametrize("name, sshd, finding", [
+    ("payload", {}, "build payload present"),
+    ("admin-key", {}, "build key present"),
+    ("user-key", {}, "build key present"),
+    ("no-comment", {}, "build key present"),
+    ("other-comment", {}, "build key present"),
+    ("values", {}, "deployment values present"),
+    ("sshd-running", {"status": "Running"}, "ssh is on"),
+    ("sshd-manual", {"start": "Manual"}, "ssh is on"),
+])
+def test_proof_open_names_each_leftover(tmp_path, name, sshd, finding):
+    ran = _proof_open(tmp_path, _windows_leftover(name), **sshd)
+    assert ran.result == [f"failed|{finding}"], ran.out
+    assert ran.log == SSHD_OPENED, ran.out
+    # Only the proof's key may log in, whatever the file held.
+    assert ran.keys == [PROOF_KEY], ran.out
+
+
+@requires_ntfs_acl
+def test_proof_open_another_key_is_not_the_build_key(tmp_path):
+    ran = _proof_open(tmp_path, _windows_leftover("other-key"))
+    assert ran.result == ["ok"], ran.out
+
+
+@requires_ntfs_acl
+def test_proof_open_keep_ssh_leaves_sshd_to_the_image(tmp_path):
+    # Its first-boot step makes the clone's host keys and then starts sshd:
+    # starting it here would get in the way, and hide one that never does.
+    ran = _proof_open(tmp_path, status="Running", start="Automatic", args="-KeepSsh")
+    assert ran.result == ["ok"], ran.out
+    assert ran.log == [] and ran.keys == [PROOF_KEY], ran.out
+
+
+def test_proof_open_fits_an_encoded_command():
+    # The guest agent carries it as one -EncodedCommand argument (UTF-16,
+    # then base64), and a Windows command line ends at 32767 characters.
+    assert len(PROOF_OPEN.read_bytes().decode("ascii")) < 6000

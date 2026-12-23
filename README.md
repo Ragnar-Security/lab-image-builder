@@ -10,7 +10,9 @@ one recipe yields one native image per platform.
 A build starts a build VM from the backend's base, uploads the recipe's
 payload, runs the recipe's setup and verify scripts, seals the VM, saves the
 image, destroys the build VM and prints the `templates.yaml` lines for the
-new image. Only a build that passed verify and seal is saved.
+new image. Only a build that passed verify and seal is saved. With `PROOF` in
+the recipe (Proxmox so far), it also boots and tests a copy of the saved image
+before it reports the image as good.
 
 The full runbook (config keys, recipe keys, the backend contract, tags,
 reaping, building the Proxmox base templates for Ubuntu, Rocky Linux and
@@ -130,6 +132,10 @@ a lost node can leave one: delete it by hand once its run is over.
   node. A backup it did not make is kept; delete it when you no longer need
   it. If the run fails, it moves its own backup there if that is complete, and
   the next run offers it.
+
+It ends with the `templates.yaml` lines for the two templates.
+`SYNC_TEMPLATE_CANDIDATE=1` in the environment leaves them out: the builder
+sets it while an image with `PROOF` has not passed yet.
 
 ## Tests
 

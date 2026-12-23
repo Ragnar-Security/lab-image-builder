@@ -335,6 +335,10 @@ BASE_RECIPE = {
 # FAKE_LAST_BOOT_TIME_DRIFT makes a LastBootUpTime read print a new value
 # every time within one boot, as one did on a Windows domain controller build.
 # A call matching FAKE_SSH_STDIN_ON copies its stdin to FAKE_SSH_STDIN_TO.
+# In a copy of the saved image, the result file reads FAKE_PROOF_RESULT
+# (default ok). Host keys name the run whose VM was started last (the fake
+# backend records it), so every VM has its own, unless FAKE_SAME_HOST_KEYS is
+# set.
 FAKE_SSH = LOG_CALL + (
     'for a in "$@"; do last="$a"; done; printf "%s\\0" "$last" >> "$CALL_LOG.remote"\n'
     'case "$*" in *"${FAKE_SSH_STDIN_ON:-@none@}"*) cat > "$FAKE_SSH_STDIN_TO" ;; esac\n'
@@ -382,6 +386,11 @@ FAKE_SSH = LOG_CALL + (
     'case "$*" in *"${FAKE_SSH_STUBBORN_ON:-@none@}"*)\n'
     '  trap "" TERM; PATH=/usr/bin:/bin sleep 60 & echo $! > "$CALL_LOG.stubborn-child"\n'
     '  echo $$ > "$CALL_LOG.stubborn"; PATH=/usr/bin:/bin exec sleep 60 ;;\n'
+    'esac\n'
+    'case "$last" in\n'
+    '  *image-proof*) printf "%s\\n" "${FAKE_PROOF_RESULT-ok}" ;;\n'
+    '  *ssh_host_*) run=$(cat "$CALL_LOG.vm-run"); [ -z "${FAKE_SAME_HOST_KEYS:-}" ] || run=same\n'
+    '    printf "ssh-%s AAAA%s root@%s\\n" rsa "$run" "$run" ed25519 "$run" "$run" ;;\n'
     'esac\n'
     "exit 0\n"
 )
@@ -1594,6 +1603,25 @@ def test_reap_destroys_each_leftover(tmp_path):
     assert "fake-cloud destroy vm-old-1" in calls
     assert "fake-cloud destroy vm-old-2" in calls
     assert "backend_start" not in calls
+
+
+def test_reap_of_an_incomplete_list(tmp_path):
+    # The backend listed two leftovers, then failed (a node did not answer):
+    # those two are reaped, and the exit code says the list was not complete.
+    env, _ = _build_env(tmp_path)
+    env["FAKE_LEFTOVERS"] = "vm-a vm-b"
+    cloud = tmp_path / "bin" / "fake-cloud"
+    cloud.write_text(cloud.read_text() + '[ "$1" != leftovers ] || exit 1\n')
+    result = _build(env, "--reap", "fake")
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.splitlines() == ["destroyed vm-a", "destroyed vm-b"]
+    assert "the list of leftovers is not complete" in result.stderr
+
+    # Nothing listed: nothing to go on.
+    env.pop("FAKE_LEFTOVERS")
+    result = _build(env, "--reap", "fake")
+    assert result.returncode == 1 and result.stdout == ""
+    assert "nothing was reaped" in result.stderr
 
 
 def test_reap_dry_run_destroys_nothing(tmp_path):

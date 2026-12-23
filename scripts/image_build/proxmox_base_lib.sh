@@ -2,15 +2,16 @@
 #
 # The engine shared by the Proxmox Linux base scripts (proxmox_base_ubuntu.sh,
 # proxmox_base_rocky.sh). Sourced, never run: the caller sources
-# proxmox_base_common.sh, parses its options and then sets, before sourcing
-# this file,
-#   APPLY IMAGE SNIPPETS VMID DATE DISK CONFIG   from its options (IMAGE
-#               may be empty: it then derives from IMAGE_URL);
-#   IMAGE_URL   the dated https URL the cloud image is fetched from when it
-#               is not on the node yet; empty: the image must be there;
-#   IMAGE_SHA256  the image's pinned SHA-256: a file on the node, or a
-#               download, that hashes to anything else stops the run before
-#               anything is created;
+# proxmox_base_common.sh, parses its options (parse_linux_options) and then
+# sets, before sourcing this file,
+#   PIN_URL, PIN_SHA256  the default cloud image: the dated https URL it is
+#               fetched from when it is not on the node yet, and its SHA-256.
+#               A file on the node, or a download, that hashes to anything
+#               else stops the run before anything is created. --image-url
+#               and --sha256 replace them; --image alone names a file that
+#               must be on the node;
+#   SHA_SOURCE  where the distribution publishes an image's SHA-256, for the
+#               error when --image-url comes without --sha256;
 #   IMAGE_URL_RE, IMAGE_URL_FORM  the regex a dated image URL of this
 #               distribution matches, and its description for errors;
 #   image_file  prints the node-side file name for a URL (dated, so two
@@ -37,6 +38,13 @@ SCRIPT_NAME="scripts/image_build/$(basename "$0")"
 ISO_DIR=/var/lib/vz/template/iso
 
 # --- the cloud image: pinned bytes, and only a dated URL to fetch them -----
+if [ -n "$IMAGE_URL" ]; then
+    [ "$SHA_GIVEN" -eq 1 ] || die "--image-url needs --sha256 (the image's SHA-256 from $SHA_SOURCE)"
+elif [ -z "$IMAGE" ]; then
+    IMAGE_URL="$PIN_URL"
+fi
+[ "$SHA_GIVEN" -eq 1 ] || IMAGE_SHA256="$PIN_SHA256"
+
 load_config
 
 [[ "$IMAGE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "--sha256 must be 64 lowercase hex digits (got '$IMAGE_SHA256')"

@@ -75,29 +75,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=proxmox_base_common.sh
 source "$SCRIPT_DIR/proxmox_base_common.sh"
 
-IMAGE=""
-IMAGE_URL=""
-IMAGE_SHA256=""
-SHA_GIVEN=0
-SNIPPETS=local
-DISK=20G
-
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --apply) APPLY=1 ;;
-        --dry-run) APPLY=0 ;;
-        --image) IMAGE="${2:?--image needs a path}"; shift ;;
-        --image-url) IMAGE_URL="${2:?--image-url needs a URL}"; shift ;;
-        --sha256) IMAGE_SHA256="${2?--sha256 needs a SHA-256}"; SHA_GIVEN=1; shift ;;
-        --snippets) SNIPPETS="${2:?--snippets needs a storage}"; shift ;;
-        --vmid) VMID="${2:?--vmid needs a VMID}"; shift ;;
-        --date) DATE="${2:?--date needs YYYYMMDD}"; shift ;;
-        --disk) DISK="${2:?--disk needs a size}"; shift ;;
-        -h|--help) sed -n '3,70p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) printf 'ERROR: unknown option %s\n' "$1" >&2; exit 2 ;;
-    esac
-    shift
-done
+parse_linux_options "$@"
 
 NAME="base-rocky-9-$DATE"
 
@@ -108,12 +86,7 @@ NAME="base-rocky-9-$DATE"
 # rocky/9.9/; the hash stays the pin.
 PIN_URL=https://dl.rockylinux.org/pub/rocky/9.9/images/x86_64/Rocky-9-GenericCloud-Base-9.9-20261112.0.x86_64.qcow2
 PIN_SHA256=4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e
-if [ -n "$IMAGE_URL" ]; then
-    [ "$SHA_GIVEN" -eq 1 ] || die "--image-url needs --sha256 (the image's SHA-256 from its .CHECKSUM)"
-elif [ -z "$IMAGE" ]; then
-    IMAGE_URL="$PIN_URL"
-fi
-[ "$SHA_GIVEN" -eq 1 ] || IMAGE_SHA256="$PIN_SHA256"
+SHA_SOURCE="its .CHECKSUM"
 IMAGE_URL_RE='^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)*/Rocky-9-GenericCloud-Base-9\.[0-9]+-20[0-9]{6}\.[0-9]+\.x86_64\.qcow2$'
 IMAGE_URL_FORM="Rocky 9 GenericCloud image (.../Rocky-9-GenericCloud-Base-9.<minor>-<yyyymmdd>.<n>.x86_64.qcow2)"
 # Rocky's file names are dated already.

@@ -26,6 +26,38 @@ say() { printf '%s\n' "$*" >&2; }
 print_help() { sed -n '3,/^$/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; }
 unknown_option() { printf 'ERROR: unknown option %s\n' "$1" >&2; exit 2; }
 
+# The options of the two Linux scripts. They are parsed here, not in
+# proxmox_base_lib.sh, because sourcing that file runs the build. --release
+# is an option only for a caller that set TAKES_RELEASE=1.
+TAKES_RELEASE=0
+parse_linux_options() {
+    IMAGE=""
+    IMAGE_URL=""
+    IMAGE_SHA256=""
+    SHA_GIVEN=0
+    SNIPPETS=local
+    DISK=20G
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --apply) APPLY=1 ;;
+            --dry-run) APPLY=0 ;;
+            --release)
+                [ "$TAKES_RELEASE" -eq 1 ] || unknown_option "$1"
+                RELEASE="${2?--release needs 2004, 2204 or 2404}"; shift ;;
+            --image) IMAGE="${2:?--image needs a path}"; shift ;;
+            --image-url) IMAGE_URL="${2:?--image-url needs a URL}"; shift ;;
+            --sha256) IMAGE_SHA256="${2?--sha256 needs a SHA-256}"; SHA_GIVEN=1; shift ;;
+            --snippets) SNIPPETS="${2:?--snippets needs a storage}"; shift ;;
+            --vmid) VMID="${2:?--vmid needs a VMID}"; shift ;;
+            --date) DATE="${2:?--date needs YYYYMMDD}"; shift ;;
+            --disk) DISK="${2:?--disk needs a size}"; shift ;;
+            -h|--help) print_help; exit 0 ;;
+            *) unknown_option "$1" ;;
+        esac
+        shift
+    done
+}
+
 vmid_in_block() {
     [[ "$1" =~ ^[0-9]{4}$ ]] && [ "$1" -ge "$BLOCK_MIN" ] && [ "$1" -le "$BLOCK_MAX" ]
 }

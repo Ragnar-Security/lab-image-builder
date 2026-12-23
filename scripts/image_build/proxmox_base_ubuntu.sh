@@ -70,30 +70,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/proxmox_base_common.sh"
 
 RELEASE=2404
-IMAGE=""
-IMAGE_URL=""
-IMAGE_SHA256=""
-SHA_GIVEN=0
-SNIPPETS=local
-DISK=20G
-
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --apply) APPLY=1 ;;
-        --dry-run) APPLY=0 ;;
-        --release) RELEASE="${2?--release needs 2004, 2204 or 2404}"; shift ;;
-        --image) IMAGE="${2:?--image needs a path}"; shift ;;
-        --image-url) IMAGE_URL="${2:?--image-url needs a URL}"; shift ;;
-        --sha256) IMAGE_SHA256="${2?--sha256 needs a SHA-256}"; SHA_GIVEN=1; shift ;;
-        --snippets) SNIPPETS="${2:?--snippets needs a storage}"; shift ;;
-        --vmid) VMID="${2:?--vmid needs a VMID}"; shift ;;
-        --date) DATE="${2:?--date needs YYYYMMDD}"; shift ;;
-        --disk) DISK="${2:?--disk needs a size}"; shift ;;
-        -h|--help) sed -n '3,64p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) printf 'ERROR: unknown option %s\n' "$1" >&2; exit 2 ;;
-    esac
-    shift
-done
+TAKES_RELEASE=1
+parse_linux_options "$@"
 
 # Ubuntu 22.10 moved port 22 to ssh.socket (socket activation). On 20.04 and
 # 22.04 ssh.service owns it, and enabling ssh.socket there as well makes the
@@ -118,12 +96,7 @@ case "$RELEASE" in
     2404) PIN_URL=https://cloud-images.ubuntu.com/releases/noble/release-20260911/ubuntu-24.04-server-cloudimg-amd64.img
           PIN_SHA256=612b2c0cc1bc413a6cb8c38fd611794caf0f2b436c50013d8b3794db12ad7354 ;;
 esac
-if [ -n "$IMAGE_URL" ]; then
-    [ "$SHA_GIVEN" -eq 1 ] || die "--image-url needs --sha256 (the image's SHA-256 from that release's SHA256SUMS)"
-elif [ -z "$IMAGE" ]; then
-    IMAGE_URL="$PIN_URL"
-fi
-[ "$SHA_GIVEN" -eq 1 ] || IMAGE_SHA256="$PIN_SHA256"
+SHA_SOURCE="that release's SHA256SUMS"
 IMAGE_URL_RE="^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)*/(release-)?20[0-9]{6}(\.[0-9]+)?/ubuntu-${VERSION/./\\.}-server-cloudimg-amd64\.img$"
 IMAGE_URL_FORM="Ubuntu $VERSION release image (.../release-<serial>/ubuntu-$VERSION-server-cloudimg-amd64.img)"
 # The node-side name carries the serial, so two pins never share a file.

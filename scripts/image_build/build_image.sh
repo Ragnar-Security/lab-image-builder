@@ -2,7 +2,8 @@
 # Build a VM image from a recipe on one backend (proxmox, aws, gcp or azure).
 #
 # Usage:
-#   build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
+#   build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR]
+#                  [--keep-on-failure] <recipe.env> <backend>
 #   build_image.sh --check [--catalog-dir DIR] <recipe.env> <backend>
 #   build_image.sh --reap <backend> [--dry-run]
 #
@@ -38,8 +39,17 @@
 # no problem was found, 1 that the platform has one, 2 that the input was
 # refused. A dirty repo is only a warning here. Every build runs the same checks.
 #
+# --keep-on-failure: a build that fails (exit 1) while its VM can be reached
+# leaves that VM running, with its tags and its expiry, and prints how to log in.
+# That is the build VM from its first SSH answers until the seal starts, or a
+# proof VM from its first SSH answers until its proof has passed. The key moves
+# to ~/.image-build/kept/<run ID>/key, and an image under proof is rejected as
+# ever. Everything else is cleaned up as without the option: after a signal, in
+# the seal or the save, when no VM answered, and when the key cannot be stored or
+# the way in cannot be printed. --reap destroys a kept VM once it has expired.
+#
 # Stdout carries only the templates.yaml lines (or, for --reap, the reaped
-# IDs); everything else goes to stderr.
+# IDs); everything else goes to stderr. A build ends with the time each step took.
 #
 # Proof (PROOF=verify or boot): the build VM is destroyed right after the save,
 # and a second VM, with a run ID, an expiry and a key of its own, is started
@@ -92,6 +102,11 @@
 #   IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS  how long one destroy of the build VM,
 #                             at the end of a build or in the exit trap, may
 #                             run before it is killed (default 900).
+#   IMAGE_BUILD_LOG_DIR       an existing directory in which a build also writes
+#                             its stderr, as <run ID>.log, readable by its owner
+#                             only (default: no log, since what a recipe's
+#                             scripts print may be secret). --dry-run, --check
+#                             and --reap write none.
 #
 # Setup contract: exit 0 when done; exit 100 when done but the VM needs a
 # reboot (never reboot from the script). Any other code fails the build. An
@@ -153,8 +168,8 @@
 #   backend_reject <image_name> <step>
 #                               marks the candidate as failed, and prints on
 #                               stderr the command that deletes it. Runs in the
-#                               exit trap, in a child, after the VM is gone;
-#                               must succeed when nothing was saved.
+#                               exit trap, in a child, after the VM is gone or
+#                               kept; must succeed when nothing was saved.
 #   backend_replicate           optional: copies the candidate and sets
 #                               REPLICA_REF to the copy, which is then proven.
 # With PROOF set, CANDIDATE is 1 from before backend_save. backend_save must
@@ -203,17 +218,26 @@ SETUP_REBOOT_RC=100
 # KILLs it, and how long it lets backend_destroy run before it KILLs that.
 CHILD_STOP_SECONDS="${IMAGE_BUILD_CHILD_STOP_SECONDS:-20}"
 DESTROY_TIMEOUT_SECONDS="${IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS:-900}"
+# How long the end of a build waits for the log's last lines to be written.
+LOG_STOP_SECONDS=5
 
 DRY_RUN=0
 CHECK=0
 QUERY_LIVE=0
 CHILD_PID=""
 WATCHDOG_PID=""
+LOG_PID=""
 TMP_DIR=""
 STARTED=0
 DESTROYED=0
 LOGGED=0
 STEP="startup"
+# The steps since startup, and when each began (in $SECONDS).
+STEP_NAMES=()
+STEP_STARTS=()
+KEEP_ON_FAILURE=0
+# 1 while the VM is one that --keep-on-failure would keep.
+KEEPABLE=0
 BACKEND=""
 BUILD_VM_ID=""
 BUILD_SSH_HOST=""
@@ -235,11 +259,18 @@ config_error() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
 
 usage() {
   cat >&2 <<'EOF'
-Usage: build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
+Usage: build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] [--keep-on-failure] <recipe.env> <backend>
        build_image.sh --check [--catalog-dir DIR] <recipe.env> <backend>
        build_image.sh --reap <backend> [--dry-run]
 EOF
   exit 2
+}
+
+# Begin step $1, which an error from here on is reported under.
+step() {
+  STEP="$1"
+  STEP_NAMES+=("$1")
+  STEP_STARTS+=("$SECONDS")
 }
 
 # Run a command in the background and wait for it, so a signal is handled
@@ -351,6 +382,25 @@ checked() {
 
 # The run's own temporary directory; the exit trap removes it.
 make_tmp_dir() { TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/image-build.XXXXXX")"; }
+
+# From here on, write stderr to LOG_FILE as well. The writer outlives every signal
+# that stops the build, so that the log has the cleanup in it too, and it goes on
+# when the reader of stderr is gone (tee then drops that output). The builder and
+# all it runs write to a pipe that always has a reader. See stop_log.
+start_log() {
+  LOG_FILE="$LOG_DIR/$RUN_ID.log"
+  (umask 077; : >"$LOG_FILE") || config_error "cannot write $LOG_FILE (IMAGE_BUILD_LOG_DIR)"
+  mkfifo "$TMP_DIR/stderr"
+  # Opened for both reading and writing first: opening one end alone waits for
+  # the other, for ever if a signal ended the writer of the log before that.
+  exec 3<>"$TMP_DIR/stderr" 4<"$TMP_DIR/stderr"
+  (
+    trap '' HUP INT TERM PIPE
+    exec tee -a "$LOG_FILE" <&4 >&2 3>&- 4<&-
+  ) &
+  LOG_PID=$!
+  exec 2>"$TMP_DIR/stderr" 3>&- 4<&-
+}
 
 # Format a Unix time as UTC yyyymmddhhmm (GNU date, then BSD date).
 utc_stamp() {
@@ -860,7 +910,7 @@ check_host_keys() {
 # it, and destroy it. Call it as a plain statement, like the backend functions.
 prove_image() {
   local ref="$1" mode="$2" rc=0
-  STEP="proof of $ref: start VM"
+  step "proof of $ref: start VM"
   new_run_id
   new_run_key
   write_open_script "$TMP_DIR/proof-open"
@@ -874,23 +924,25 @@ prove_image() {
   ssh_setup
   log "proof VM ${BUILD_VM_ID:-?} at $SSH_TARGET${BUILD_SSH_JUMP:+ via $BUILD_SSH_JUMP}"
 
-  STEP="proof of $ref: wait for SSH"
+  step "proof of $ref: wait for SSH"
   wait_ssh "$SSH_WAIT_SECONDS"
-  STEP="proof of $ref: leftovers"
+  KEEPABLE=1
+  step "proof of $ref: leftovers"
   check_leftovers
-  STEP="proof of $ref: host keys"
+  step "proof of $ref: host keys"
   check_host_keys
 
   if [ "$mode" = verify ]; then
-    STEP="proof of $ref: upload payload"
+    step "proof of $ref: upload payload"
     remote_upload "$PAYLOAD_PATH"
-    STEP="proof of $ref: $PROOF_SCRIPT"
+    step "proof of $ref: $PROOF_SCRIPT"
     log "proof script: $PROOF_SCRIPT"
     remote_script "$PROOF_SCRIPT" || rc=$?
     [ "$rc" -eq 0 ] || die "the proof script failed in a copy of the saved image (exit $rc)"
   fi
 
-  STEP="proof of $ref: destroy VM"
+  step "proof of $ref: destroy VM"
+  KEEPABLE=0
   destroy_vm
   log "proof ($mode) of $ref passed"
 }
@@ -978,6 +1030,84 @@ destroy_vm() {
   BUILD_VM_ID=""
 }
 
+# Leave the VM running for --keep-on-failure: move its key out of the temporary
+# directory, to where the operator finds it. Fails, with no key left behind, if
+# that is not possible, or if nobody reads stderr: then the VM has to go, because
+# nobody could log in to it, or would know of it.
+KEPT_DIR=""
+keep_vm() {
+  local dir="$HOME/.image-build/kept/$RUN_ID"
+  log "keeping VM $BUILD_VM_ID (--keep-on-failure)" || return 1
+  if ! (umask 077 && mkdir -p "$dir" && chmod 700 "$dir" && mv "$TMP_DIR/key" "$dir/key" && chmod 600 "$dir/key"); then
+    rm -rf "$dir"
+    cleanup_log "WARNING: could not keep the key of VM $BUILD_VM_ID in $dir, so the VM is not kept either"
+    return 1
+  fi
+  KEPT_DIR="$dir"
+}
+
+# How to log in to the kept VM, and when and how it goes away. The SSH command is
+# the one the build used, with the key where it is now.
+print_kept_vm() {
+  local name path reap="" expires="$BUILD_EXPIRES_UTC"
+  # The value of its -i, see ssh_setup.
+  SSH_OPTS[1]="$KEPT_DIR/key"
+  # What the reap needs from this build's environment, wherever it is run.
+  for name in IMAGE_BUILD_CONFIG IMAGE_BUILD_BACKENDS_DIR; do
+    path="${!name:-}"
+    if [ -n "$path" ]; then
+      [[ "$path" == /* ]] || path="$PWD/$path"
+      reap+="$name=$(printf '%q' "$path") "
+    fi
+  done
+  reap+="$(printf '%q --reap %q' "$SCRIPT_DIR/$PROG" "$BACKEND")"
+  cleanup_log "VM $BUILD_VM_ID is kept. To log in:"
+  cleanup_log "  ssh$(printf ' %q' "${SSH_OPTS[@]}" "$SSH_TARGET")"
+  if [ "$CANDIDATE" = 1 ] && [ -n "$IMAGE_ID" ]; then
+    cleanup_log "It runs a copy of image $IMAGE_NAME, which is kept too (see above)."
+  fi
+  cleanup_log "It expires at ${expires:0:4}-${expires:4:2}-${expires:6:2} ${expires:8:2}:${expires:10:2} UTC. This destroys it after that:"
+  cleanup_log "  $reap"
+  cleanup_log "Its key stays until you delete it: rm -r $(printf '%q' "$KEPT_DIR")"
+}
+
+# One row of the table below: $1 seconds, $2 what they were spent on.
+timing_row() {
+  cleanup_log "$(printf '  %d:%02d:%02d  %s' $(($1 / 3600)) $(($1 / 60 % 60)) $(($1 % 60)) "$2")"
+}
+
+# How long each step took. The last one ended at $1 (in $SECONDS), when the exit
+# trap began; $2 is the exit code.
+print_timings() {
+  local i end last=$((${#STEP_NAMES[@]} - 1)) name
+  [ "$last" -ge 0 ] || return 0
+  cleanup_log "time per step (h:mm:ss):"
+  for ((i = 0; i <= last; i++)); do
+    name="${STEP_NAMES[i]}"
+    if [ "$i" -lt "$last" ]; then
+      end="${STEP_STARTS[i + 1]}"
+    else
+      end="$1"
+      [ "$2" -eq 0 ] || name+=" (failed)"
+    fi
+    timing_row $((end - STEP_STARTS[i])) "$name"
+  done
+  if [ "$SECONDS" -gt "$1" ]; then
+    timing_row $((SECONDS - $1)) "cleanup"
+  fi
+  timing_row "$SECONDS" "total"
+}
+
+# Wait until the log holds everything written so far: close the pipe, whose
+# writer then ends. Something that outlived its kill may hold it open, hence
+# the bound.
+stop_log() {
+  [ -n "$LOG_PID" ] || return 0
+  exec 2>/dev/null
+  bounded_wait "$LOG_PID" "$LOG_STOP_SECONDS"
+  LOG_PID=""
+}
+
 # The EXIT trap, entered at most once. Further signals are ignored from here
 # on (a tool the destroy runs inherits that), so a second TERM, an INT or a
 # HUP cannot cut the destroy short; instead every wait here is bounded. In
@@ -985,9 +1115,10 @@ destroy_vm() {
 # the run's temporary directory (build key, payload archive) is removed,
 # whatever happened to the child (no backend_destroy needs it); the destroy
 # runs for at most DESTROY_TIMEOUT_SECONDS; an image that was being saved or
-# proven is marked as failed, within the same bound.
+# proven is marked as failed, within the same bound. With --keep-on-failure, a
+# failure that is no signal may leave the VM, and its key, instead (keep_vm).
 cleanup() {
-  local rc=$?
+  local rc=$? trap_start=$SECONDS
   trap '' INT TERM HUP PIPE
   trap - EXIT
   set +e
@@ -1007,9 +1138,22 @@ cleanup() {
     fi
     CHILD_PID=""
   fi
+  case "$rc" in
+    0|1|2|129|130|143) ;;
+    *) rc=1 ;;
+  esac
+  # 2 means the core rejected the input before the build began. Past that, a
+  # 2 (from a backend, or a tool it ran) is a build failure.
+  if [ "$rc" -eq 2 ] && [ "$STEP" != startup ]; then
+    rc=1
+  fi
+  # A dry run has no VM to keep.
+  if [ "$KEEP_ON_FAILURE" = 1 ] && [ "$KEEPABLE" = 1 ] && [ "$rc" -eq 1 ] && [ "$DRY_RUN" = 0 ]; then
+    keep_vm
+  fi
   [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
   TMP_DIR=""
-  if [ "$STARTED" = 1 ] && [ "$DESTROYED" = 0 ]; then
+  if [ "$STARTED" = 1 ] && [ "$DESTROYED" = 0 ] && [ -z "$KEPT_DIR" ]; then
     cleanup_log "destroying build VM ${BUILD_VM_ID:-(none recorded)}"
     bounded_destroy
     if [ "$BOUNDED_TIMED_OUT" = 1 ]; then
@@ -1027,15 +1171,10 @@ cleanup() {
       cleanup_log "WARNING: could not mark image $IMAGE_NAME as failed; do not use it, and delete it by hand"
     fi
   fi
-  case "$rc" in
-    0|1|2|129|130|143) ;;
-    *) rc=1 ;;
-  esac
-  # 2 means the core rejected the input before the build began. Past that, a
-  # 2 (from a backend, or a tool it ran) is a build failure.
-  if [ "$rc" -eq 2 ] && [ "$STEP" != startup ]; then
-    rc=1
+  if [ -n "$KEPT_DIR" ]; then
+    print_kept_vm
   fi
+  print_timings "$trap_start" "$rc"
   if [ "$rc" -ne 0 ] && [ "$STEP" != startup ]; then
     if [ "$LOGGED" = 1 ]; then
       cleanup_log "FAILED during $STEP (exit $rc), after image $IMAGE_ID was saved and logged"
@@ -1047,6 +1186,7 @@ cleanup() {
       cleanup_log "FAILED during $STEP (exit $rc); no image was recorded"
     fi
   fi
+  stop_log
   exit "$rc"
 }
 
@@ -1116,6 +1256,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --check) CHECK=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
+    --keep-on-failure) KEEP_ON_FAILURE=1 ;;
     --catalog-dir)
       [ $# -ge 2 ] && [ -n "$2" ] || usage
       CATALOG_DIR="$2"
@@ -1143,9 +1284,12 @@ if [ "$DRY_RUN" = 0 ] && ! command -v pgrep >/dev/null 2>&1; then
   config_error "pgrep is required (procps on Linux): the exit trap uses it to stop every process a build or reap started"
 fi
 
-[ "$CHECK" = 0 ] || [ "$DRY_RUN" = 0 ] || usage
+if [ "$CHECK" = 1 ]; then
+  [ "$DRY_RUN" = 0 ] && [ "$KEEP_ON_FAILURE" = 0 ] || usage
+fi
 if [ -n "$REAP_BACKEND" ]; then
-  [ "${#POSITIONAL[@]}" -eq 0 ] && [ "$ALLOW_DIRTY" = 0 ] && [ -z "$CATALOG_DIR" ] && [ "$CHECK" = 0 ] || usage
+  [ "${#POSITIONAL[@]}" -eq 0 ] && [ "$ALLOW_DIRTY" = 0 ] && [ -z "$CATALOG_DIR" ] && [ "$CHECK" = 0 ] \
+    && [ "$KEEP_ON_FAILURE" = 0 ] || usage
   reap "$REAP_BACKEND"
   exit $?
 fi
@@ -1168,6 +1312,10 @@ is_posint "$TTL_MINUTES" || config_error "IMAGE_BUILD_TTL_MINUTES must be a posi
 SSH_WAIT_SECONDS="${IMAGE_BUILD_SSH_WAIT_SECONDS:-900}"
 is_posint "$SSH_WAIT_SECONDS" \
   || config_error "IMAGE_BUILD_SSH_WAIT_SECONDS must be a positive integer (got '$SSH_WAIT_SECONDS')"
+LOG_DIR="${IMAGE_BUILD_LOG_DIR:-}"
+if [ -n "$LOG_DIR" ] && { [ ! -d "$LOG_DIR" ] || [ ! -w "$LOG_DIR" ] || [ ! -x "$LOG_DIR" ]; }; then
+  config_error "IMAGE_BUILD_LOG_DIR must name an existing directory that is writable (got '$LOG_DIR')"
+fi
 
 # --- recipe --------------------------------------------------------------------
 
@@ -1313,17 +1461,19 @@ else
   read -r _ BUILD_KEY _ <"$TMP_DIR/key.pub"
   if [ "$DRY_RUN" = 1 ]; then
     log "DRY RUN: nothing that reaches a VM or a cloud is executed"
+  elif [ -n "$LOG_DIR" ]; then
+    start_log
   fi
   log "run $RUN_ID: $IMAGE_BUILD_RECIPE@$IMAGE_BUILD_COMMIT on $BACKEND -> $IMAGE_NAME (expires $BUILD_EXPIRES_UTC UTC)"
 fi
 
-STEP="resolve base"
+step "resolve base"
 capture BASE_ID backend_resolve_base "$BASE_PATTERN"
 [ -n "$BASE_ID" ] && [[ "$BASE_ID" != *$'\n'* ]] || die "backend_resolve_base '$BASE_PATTERN' must print exactly one ID (got '$BASE_ID')"
 log "base: $BASE_ID"
 
 if declare -F backend_check_recipe >/dev/null; then
-  STEP="check recipe"
+  step "check recipe"
   checked backend_check_recipe "$BASE_ID"
   [ "$CHECKED_RC" -eq 0 ] || die "$IMAGE_BUILD_RECIPE cannot be built on $BACKEND as things are (see above); nothing was started"
 fi
@@ -1332,24 +1482,25 @@ if [ "$CHECK" = 1 ]; then
   exit 0
 fi
 
-STEP="start build VM"
+step "start build VM"
 STARTED=1
 backend_start "$RUN_ID" "$BASE_ID" "$TMP_DIR/key.pub"
 ssh_setup
 log "build VM ${BUILD_VM_ID:-?} at $SSH_TARGET${BUILD_SSH_JUMP:+ via $BUILD_SSH_JUMP}"
 wait_ssh "$SSH_WAIT_SECONDS"
+KEEPABLE=1
 
-STEP="upload payload"
+step "upload payload"
 remote_upload "$PAYLOAD_PATH"
 
 if [ "$LAB_VALUES" = yes ]; then
-  STEP="install lab-values"
+  step "install lab-values"
   log "LAB_VALUES=yes: installing the per-deployment values receiver before setup"
   remote_install_lab_values
 fi
 
 for ((pass = 1; pass <= SETUP_PASSES; pass++)); do
-  STEP="setup pass $pass/$SETUP_PASSES"
+  step "setup pass $pass/$SETUP_PASSES"
   log "$STEP: $SETUP"
   if [ "$pass" -gt 1 ]; then
     ensure_payload
@@ -1380,7 +1531,7 @@ for ((pass = 1; pass <= SETUP_PASSES; pass++)); do
   esac
 done
 
-STEP="verify"
+step "verify"
 ensure_payload
 log "verify: $VERIFY"
 rc=0
@@ -1389,18 +1540,20 @@ remote_script "$VERIFY" || rc=$?
 
 if [ "$PROOF" != off ]; then
   # The seal deletes them.
-  STEP="read host keys"
+  step "read host keys"
   read_host_keys SEEN_HOST_KEYS
   CANDIDATE=1
 fi
 
-STEP="seal"
+step "seal"
+# Half sealed, the VM would neither let anyone in nor show what went wrong.
+KEEPABLE=0
 log "seal (KEEP_SSH=$KEEP_SSH)"
 rc=0
 remote_seal || rc=$?
 [ "$rc" -eq 0 ] || die "seal failed (exit $rc); the image is not saved"
 
-STEP="save image"
+step "save image"
 # Before the save: one that fails or is stopped may have made the image.
 UNDECIDED="$CANDIDATE"
 backend_save "$IMAGE_NAME"
@@ -1412,18 +1565,18 @@ else
 fi
 
 if [ "$PROOF" != off ]; then
-  STEP="destroy build VM"
+  step "destroy build VM"
   destroy_vm
   prove_image "$IMAGE_ID" "$PROOF"
   if declare -F backend_replicate >/dev/null; then
-    STEP="copy image"
+    step "copy image"
     backend_replicate
     if [ -n "$REPLICA_REF" ]; then
       # A copy is made by a path of its own, so it has to boot as well.
       prove_image "$REPLICA_REF" boot
     fi
   fi
-  STEP="accept image"
+  step "accept image"
   backend_accept "$IMAGE_NAME"
   UNDECIDED=0
   log "image accepted: $IMAGE_ID"
@@ -1449,7 +1602,7 @@ append_build_log() {
   ) 9<"$dir"
 }
 
-STEP="write build log"
+step "write build log"
 LOG_LINE="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BACKEND" \
   "$IMAGE_ID" "$IMAGE_NAME" "$BASE_ID" "$IMAGE_BUILD_RECIPE" "$IMAGE_BUILD_COMMIT" pass)"
 if [ "$DRY_RUN" = 1 ]; then
@@ -1461,7 +1614,7 @@ fi
 
 catalog_failed=0
 if [ -n "$CATALOG_DIR" ]; then
-  STEP="write pending catalog entry"
+  step "write pending catalog entry"
   catalog_entry="$CATALOG_DIR/$IMAGE_PREFIX.json"
   writer=(python3 "$SCRIPT_DIR/images_entry.py")
   entry_args=("$catalog_entry" "$IMAGE_PREFIX" "$BACKEND" "$IMAGE_ID" "$IMAGE_NAME")
@@ -1480,14 +1633,14 @@ fi
 
 # A proof has destroyed every VM by now.
 if [ "$DESTROYED" = 0 ]; then
-  STEP="destroy build VM"
+  step "destroy build VM"
   destroy_vm
 fi
 
-STEP="templates.yaml"
+step "templates.yaml"
 log "templates.yaml lines for $IMAGE_NAME:"
 backend_templates_yaml "$IMAGE_ID"
 if [ "$catalog_failed" = 1 ]; then
-  STEP="write pending catalog entry"
+  step "write pending catalog entry"
   exit 1
 fi

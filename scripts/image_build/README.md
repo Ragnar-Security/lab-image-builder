@@ -12,7 +12,7 @@ image IDs or keys. Those go in `config.env`, which is untracked.
 ## What it does
 
 ```
-build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
+build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] [--keep-on-failure] <recipe.env> <backend>
 build_image.sh --check [--catalog-dir DIR] <recipe.env> <backend>
 build_image.sh --reap <backend> [--dry-run]
 ```
@@ -52,7 +52,8 @@ SIGTERM and SIGHUP, in any phase (start, SSH wait, upload, setup, verify,
 seal, save), and then removes the run's temporary directory (the build key
 and `payload.tgz`). If the destroy itself fails, the script says so and tells
 you to run `--reap`. Only a build that passed verify and seal is saved, logged
-and printed.
+and printed. The one exception is `--keep-on-failure`: see "Diagnose a build
+that fails".
 
 The trap holds up when the signal also killed the processes around the
 builder:
@@ -139,6 +140,58 @@ type, and a disk smaller than what a public AMI maps, whose owner lets nobody
 read its snapshot (EC2 most likely refuses that disk). On Proxmox there is no
 check of free space: thin storage does not say what a build will need.
 
+### Diagnose a build that fails
+
+**The step and the times.** A build ends with a table of how long each step
+took, on stderr, whether it passed or not. The step that failed is marked, and
+the last line names it again with the exit code:
+
+```
+[image-build] time per step (h:mm:ss):
+[image-build]   0:00:02  resolve base
+[image-build]   0:00:03  check recipe
+[image-build]   0:01:10  start build VM
+[image-build]   0:00:04  upload payload
+[image-build]   0:12:31  setup pass 1/1
+[image-build]   0:00:08  verify (failed)
+[image-build]   0:00:05  cleanup
+[image-build]   0:14:03  total
+[image-build] FAILED during verify (exit 1); no image was recorded
+```
+
+**A saved log.** Set `IMAGE_BUILD_LOG_DIR` to an existing directory, and every
+build also writes its stderr to `<run ID>.log` in it. The run ID is the build's,
+which its first line shows. The log is complete when the build has ended, also
+when a signal ended it or when whatever read stderr is gone. It is off by
+default, and only its owner can read the file, because it holds whatever the
+recipe's scripts print. Choose a directory outside the recipe's repo: a log in
+it makes the repo dirty, and the next build refuses that. Nothing deletes old
+logs. `--dry-run`, `--check` and `--reap` write none.
+
+**Keep the VM.** With `--keep-on-failure`, a build that fails while its VM can be
+reached leaves the VM running:
+
+- the build VM, from its first SSH answers until the seal starts;
+- a proof VM, from its first SSH answers until its proof has passed. The image is
+  rejected and marked as failed all the same, and kept as always.
+
+The build then prints the `ssh` command to log in, jump host included, the time
+at which the VM expires, and the `--reap` command that destroys it from then on.
+The exit code is still 1. On Linux, `builder` has passwordless `sudo`; on Windows
+you are `Administrator`.
+
+- The VM's key moves to `~/.image-build/kept/<run ID>/key` (directory 0700, file
+  0600). `--reap` does not delete it: use the `rm` command the build prints. The
+  key opens that one VM and nothing else.
+- The VM keeps the tags and the expiry it was started with, so it lives for
+  `IMAGE_BUILD_TTL_MINUTES` from its start, not from the failure. On a cloud it
+  costs money until then, and `--reap` has to be run: nothing runs it by itself.
+  To be rid of the VM sooner, delete it on the platform.
+- In every other case the VM is destroyed as without the option: after a signal
+  (Ctrl-C included), when the seal or the save fails, when no VM answered over
+  SSH, when the key cannot be stored, and when nobody reads stderr any more, so
+  that nobody would learn of the VM.
+
 ### Output and exit codes
 
 Stdout carries only the `templates.yaml` lines (for `--reap`, the IDs it
@@ -148,7 +201,7 @@ reaped). Everything else, including every `DRY-RUN:` line, goes to stderr.
 |---|---|
 | 0 | Success |
 | 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a problem that the checks before the build found (see "Check a recipe before you build it"), a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
-| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an invalid image name, a config that sets a recipe key, or a config the backend's `backend_check_config` rejects. |
+| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an `IMAGE_BUILD_LOG_DIR` that is no writable directory, an invalid image name, a config that sets a recipe key, or a config the backend's `backend_check_config` rejects. |
 | 129, 130, 143 | Hung up (HUP), interrupted (INT) or terminated (TERM); the trap still ran |
 
 ### Image names and the build log
@@ -265,6 +318,8 @@ from.
 end of a build: how long the exit trap gives the running command after TERM
 before KILL, and how long one destroy of the build VM may run, in the trap or
 as the build's last step (see "What it does").
+`IMAGE_BUILD_LOG_DIR` (environment, default unset) names a directory in which
+every build saves its log (see "Diagnose a build that fails").
 
 ## Recipe keys
 
@@ -423,7 +478,7 @@ to one that merely has the same image name.
 
 **What a failed proof leaves.** The build exits 1 and names the step, for
 example `FAILED during proof of pve:8000: leftovers`. The proof VM is
-destroyed. Nothing is logged, written to the catalog directory or printed on
+destroyed, or kept with `--keep-on-failure`. Nothing is logged, written to the catalog directory or printed on
 stdout. The image is kept so that you can look at it: each copy is marked as
 failed (`image-failed=<image-name> image-run=<run-id>` in the description on
 Proxmox), and the command that deletes it is printed. Delete it when you are

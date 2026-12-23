@@ -4,6 +4,7 @@ what happens in which order, that every failure and signal leaves no VM behind
 and the image marked as failed, and that a recipe without PROOF builds as it
 always did."""
 
+import os
 import re
 import shutil
 import signal
@@ -13,8 +14,8 @@ from pathlib import Path
 import pytest
 
 from tests.test_image_build import (
-    FAKE_BACKENDS, IMAGE_BUILD, LOG_CALL, SIGNAL_RC, _append, _build, _build_env, _build_log, _calls,
-    _remote_commands, _tool)
+    BUILD, FAKE_BACKENDS, IMAGE_BUILD, LOG_CALL, SIGNAL_RC, _append, _build, _build_env, _build_log, _calls,
+    _remote_commands, _tool, _wait_for)
 from tests.test_image_build_hangs import _signal_when_hung
 from tests.test_proof_open import _image, _keys, _result
 
@@ -375,6 +376,31 @@ def test_signal_around_the_proof_leaves_no_vm_and_rejects(tmp_path, command, pro
         assert f"fake-cloud destroy vm-{run}\n" in _calls(tmp_path)
     else:
         _assert_no_vm_left(tmp_path)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=lambda s: s.name)
+def test_signal_during_proof_with_a_log_and_no_reader_of_stderr(tmp_path, sig):
+    # As above, sent to the whole group once the reader of stderr has gone.
+    env, recipe = _proof_env(tmp_path, PROOF_SCRIPT="prove.sh")
+    env = _hang_once(tmp_path, env, "ssh", "prove.sh")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env["IMAGE_BUILD_LOG_DIR"] = str(logs)
+    proc = subprocess.Popen(["bash", str(BUILD), str(recipe), "fake"], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        _wait_for((tmp_path / "hung").exists, proc, "the proof script hung")
+        proc.stderr.close()
+        os.killpg(proc.pid, sig)
+        assert proc.wait(timeout=30) == SIGNAL_RC[sig]
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    assert _steps(tmp_path)[-2:] == ["destroy", "reject"]
+    _assert_no_vm_left(tmp_path)
+    (log,) = logs.iterdir()
+    assert re.fullmatch(rf"\[image-build\] FAILED during proof of img-\S+: prove\.sh \(exit {SIGNAL_RC[sig]}\); "
+                        r"no image was recorded", log.read_text().splitlines()[-1])
 
 
 # --- refusals and dry run -----------------------------------------------------------

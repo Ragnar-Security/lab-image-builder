@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_image_build import ROOT, IMAGE_BUILD, _build, _build_env, _build_log
+from tests.test_image_build import ROOT, IMAGE_BUILD, _build, _build_env, _build_log, _printed_command, _tool
 
 BACKENDS = IMAGE_BUILD / "backends"
 SYNC = ROOT / "scripts" / "sync_template.sh"
@@ -1575,6 +1575,41 @@ def test_reap_covers_both_nodes(tmp_path):
     assert [(n, w[1], w[2]) for n, w in _rows(tmp_path) if w[:2] in (["qm", "stop"], ["qm", "destroy"])] == [
         ("pve", "stop", "8003"), ("pve", "destroy", "8003"), ("pve2", "stop", "8004"), ("pve2", "destroy", "8004")]
     assert set(_state(tmp_path)) == {*_cluster(), "8005", "8501", "8502"}
+
+
+@pytest.mark.parametrize("node, vmid, images", [("pve", "8000", {}), ("pve2", "8001", {"8000", "8500"})],
+                         ids=["build-vm", "proof-vm-on-the-replica-node"])
+def test_kept_vm_is_reaped_after_expiry(tmp_path, node, vmid, images):
+    env, recipe = _pve_env(tmp_path, _cluster(), PROOF="verify")
+    env["HOME"] = str(tmp_path)
+    if images:
+        env["FAKE_PROOF_FAILS_ON"] = "pve2"
+    else:
+        env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+    result = _build(env, "--keep-on-failure", recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    guests = _state(tmp_path)
+    assert set(guests) == {*_cluster(), vmid, *images}
+    assert (guests[vmid]["node"], guests[vmid]["status"]) == (node, "running")
+    run_id = re.fullmatch(r"image-build=(ib-\d{12}-[0-9a-f]{16}) image-build-expires=\d{12}",
+                          guests[vmid]["description"]).group(1)
+    # Both copies are marked as failed all the same.
+    assert all(guests[v]["description"].startswith("image-failed=") for v in images)
+    # On either node, the way in leads through the build node.
+    login = _printed_command(result.stderr, "ssh -i")
+    assert f"/{run_id}/key " in login and login.endswith(" -J root@pve-host.invalid builder@192.0.2.10"), login
+
+    reap = ["bash", "-c", _printed_command(result.stderr, "--reap")]
+    env.pop("FAKE_SSH_FAIL_ON", None)
+    early = subprocess.run(reap, env=env, capture_output=True, text=True, timeout=30)
+    assert early.returncode == 0 and early.stdout == "", early.stderr
+    assert vmid in _state(tmp_path)
+    # Five hours later: a build lives for four.
+    _tool(tmp_path / "bin", "date", 'PATH=/usr/bin:/bin exec date -d "+5 hours" "$@"\n')
+    late = subprocess.run(reap, env=env, capture_output=True, text=True, timeout=30)
+    assert late.returncode == 0, late.stderr
+    assert late.stdout == f"destroyed {vmid}\n"
+    assert set(_state(tmp_path)) == {*_cluster(), *images}
 
 
 def test_reap_reports_an_unreachable_replica_node(tmp_path):

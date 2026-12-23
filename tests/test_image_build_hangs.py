@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_image_build import BUILD, SIGNAL_RC, _build_env, _wait_for
+from tests.test_image_build import BUILD, SIGNAL_RC, _build_env, _keep_env, _wait_for
 from tests.test_image_build_aws import INSTANCE, _aws_env
 from tests.test_image_build_azure import _azure_env
 from tests.test_image_build_gcp import _gcp_env
@@ -83,6 +83,19 @@ def test_signal_during_a_hung_read_destroys_the_build_vm(tmp_path, backend, sig)
     assert elapsed < 15, elapsed
     assert "FAILED during start build VM" in stderr, stderr
     assert not vm_exists(tmp_path), stderr
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=lambda value: value.name)
+def test_keep_on_failure_still_destroys_on_a_signal(tmp_path, sig):
+    # Whoever stops a build wants it gone.
+    env, recipe, kept = _keep_env(tmp_path)
+    rc, stderr, elapsed = _signal_when_hung(tmp_path, _hang(tmp_path, env, "ssh", "setup.sh"),
+                                            ["--keep-on-failure", recipe, "fake"], sig)
+    assert rc == SIGNAL_RC[sig], stderr
+    assert elapsed < 15, elapsed
+    assert "fake-cloud destroy vm-" in (tmp_path / "calls.log").read_text()
+    assert not kept.exists()
     assert list((tmp_path / "tmp").iterdir()) == []
 
 

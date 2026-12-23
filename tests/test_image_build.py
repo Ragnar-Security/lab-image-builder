@@ -1206,6 +1206,48 @@ def test_hung_destroy_is_killed_and_named(tmp_path):
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
+# Sourced by the first of two builds (BASH_ENV): it stops between finding the
+# build log missing and writing its header, until $LOG_GO exists.
+PAUSE_AT_NEW_LOG = r'''
+[() {
+  builtin [ "$@" || return $?
+  if builtin [ "$1 $2" = "! -s" ]; then
+    : > "$LOG_PAUSED"
+    until builtin [ -e "$LOG_GO" ]; do PATH=/usr/bin:/bin command sleep 0.05; done
+  fi
+}
+'''
+
+
+def test_concurrent_first_builds_both_get_a_log_row(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    paused, go = tmp_path / "paused", tmp_path / "go"
+    hook = tmp_path / "pause.sh"
+    hook.write_text(PAUSE_AT_NEW_LOG)
+    command = ["bash", str(BUILD), str(recipe), "fake"]
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    first = subprocess.Popen(command, env=dict(env, BASH_ENV=str(hook), LOG_PAUSED=str(paused), LOG_GO=str(go)),
+                             start_new_session=True, **quiet)
+    second = None
+    try:
+        _wait_for(paused.exists, first, "the first build found no log")
+        second = subprocess.Popen(command, env=env, start_new_session=True, **quiet)
+        try:
+            second.wait(timeout=4)  # Or it waits for the first build's row.
+        except subprocess.TimeoutExpired:
+            pass
+        go.touch()
+        assert (first.wait(timeout=30), second.wait(timeout=30)) == (0, 0)
+    finally:
+        for proc in (first, second):
+            if proc and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+    lines = _build_log(tmp_path).read_text().splitlines()
+    assert [line.split("\t")[0] == "date" for line in lines] == [True, False, False], lines
+    # Nothing else is left in the recipe's repo, which must stay clean.
+    assert [p.name for p in _build_log(tmp_path).parent.iterdir()] == ["BUILD-LOG.tsv"]
+
+
 def test_pgrep_required_before_anything_starts(tmp_path):
     # Without pgrep the trap could not find a stopped command's descendants,
     # so a build or a reap is refused before it creates or destroys anything.

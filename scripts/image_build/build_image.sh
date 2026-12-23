@@ -1045,17 +1045,33 @@ backend_save "$IMAGE_NAME"
 [ -n "$IMAGE_ID" ] || die "backend_save set no IMAGE_ID"
 log "image: $IMAGE_ID"
 
+# Append row $1 to the build log, after the header if the log is new. Two
+# builds of one repo can both find it missing, so everything is an append: a
+# row already there is never truncated. The lock, on the log's directory so
+# that it leaves no file in the recipe's repo, keeps the header from being
+# written twice; without it (macOS has no flock) that is the worst case.
+append_build_log() {
+  local dir
+  dir="$(dirname "$BUILD_LOG")"
+  mkdir -p "$dir"
+  (
+    if command -v flock >/dev/null 2>&1; then
+      flock -w 10 9 || log "could not lock $dir; writing the build log without it"
+    fi
+    if [ ! -s "$BUILD_LOG" ]; then
+      printf 'date\tbackend\timage_id\timage_name\tbase_id\trecipe\tcommit\tverify\n' >> "$BUILD_LOG"
+    fi
+    printf '%s\n' "$1" >> "$BUILD_LOG"
+  ) 9<"$dir"
+}
+
 STEP="write build log"
 LOG_LINE="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BACKEND" \
   "$IMAGE_ID" "$IMAGE_NAME" "$BASE_ID" "$IMAGE_BUILD_RECIPE" "$IMAGE_BUILD_COMMIT" pass)"
 if [ "$DRY_RUN" = 1 ]; then
   printf 'DRY-RUN: append to %s: %s\n' "$BUILD_LOG" "$LOG_LINE" >&2
 else
-  mkdir -p "$(dirname "$BUILD_LOG")"
-  if [ ! -s "$BUILD_LOG" ]; then
-    printf 'date\tbackend\timage_id\timage_name\tbase_id\trecipe\tcommit\tverify\n' > "$BUILD_LOG"
-  fi
-  printf '%s\n' "$LOG_LINE" >> "$BUILD_LOG"
+  append_build_log "$LOG_LINE"
   LOGGED=1
 fi
 

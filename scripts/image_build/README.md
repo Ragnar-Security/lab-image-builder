@@ -334,7 +334,9 @@ path: it costs them two extra probes (20 seconds) per wait and nothing else.
 On Linux, `seal_linux.sh <yes|no>` always removes the payload, empties
 `/home/builder/.ssh/authorized_keys`, runs `passwd -l builder`, runs
 `cloud-init clean --logs` when cloud-init is present, empties
-`/etc/machine-id`, deletes the host keys, and empties shell history. Locking
+`/etc/machine-id` (and deletes a `/var/lib/dbus/machine-id` that is a file of
+its own, from which systemd would fill it again; the usual symlink stays),
+deletes the host keys, and empties shell history. Locking
 `builder`'s password does not stop the next build on a `KEEP_SSH=yes` base:
 with `UsePAM yes` (Ubuntu's and Rocky's default) sshd still accepts a public
 key for a password-locked account.

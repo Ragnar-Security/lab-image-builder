@@ -107,6 +107,28 @@ def test_seal_linux_removes_payload_and_key(tmp_path):
     assert "cloud-init clean --logs" in calls
 
 
+def test_seal_linux_removes_a_standalone_dbus_machine_id(tmp_path):
+    # systemd fills an empty /etc/machine-id from this file.
+    env = _seal_env(tmp_path / "file")
+    dbus = Path(env["SEAL_ROOT"]) / "var/lib/dbus/machine-id"
+    dbus.parent.mkdir(parents=True)
+    dbus.write_text("0123456789abcdef0123456789abcdef\n")
+    result = _seal(tmp_path / "file", env, "no")
+    assert result.returncode == 0, result.stderr
+    assert not dbus.exists()
+
+    # The usual symlink stays, and what it names is only emptied.
+    env = _seal_env(tmp_path / "link")
+    root = Path(env["SEAL_ROOT"])
+    dbus = root / "var/lib/dbus/machine-id"
+    dbus.parent.mkdir(parents=True)
+    dbus.symlink_to("../../../etc/machine-id")
+    result = _seal(tmp_path / "link", env, "no")
+    assert result.returncode == 0, result.stderr
+    assert dbus.is_symlink() and dbus.read_text() == ""
+    assert (root / "etc/machine-id").is_file()
+
+
 def test_seal_linux_ssh_off_includes_socket(tmp_path):
     # Ubuntu >= 22.10: ssh.socket owns port 22, so disabling ssh.service alone
     # leaves sshd reachable. Both units are disabled and masked, and the

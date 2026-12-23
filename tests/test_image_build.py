@@ -1206,6 +1206,52 @@ def test_hung_destroy_is_killed_and_named(tmp_path):
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
+def _still_running(tmp_path: Path) -> str:
+    """Processes of a build in tmp_path that outlived it (each names the recipe
+    or a fake on its command line)."""
+    time.sleep(1.5)  # A killed watchdog's own `sleep 1` may still end by itself.
+    return subprocess.run(["pgrep", "-af", str(tmp_path)], capture_output=True, text=True).stdout
+
+
+def test_hung_destroy_at_the_end_of_a_build_is_killed_and_named(tmp_path):
+    # No signal and no failure: the build's own last step hangs. It is held
+    # to the trap's bound, tried once more by the trap, and then reported.
+    env, recipe = _build_env(tmp_path)
+    env.update(FAKE_DESTROY_HANG="1", IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS="2")
+    cloud = tmp_path / "bin" / "fake-cloud"
+    cloud.write_text(cloud.read_text() + FAKE_CLOUD_DESTROY)
+    started = time.time()
+    result = _build(env, recipe, "fake")
+    assert time.time() - started < 30
+    assert result.returncode == 1, result.stderr
+    run_id = re.search(r"run (ib-\d{12}-[0-9a-f]{16})", result.stderr).group(1)
+    assert f"Destroy it by hand: fake build VM vm-{run_id}" in result.stderr, result.stderr
+    assert re.search(r"FAILED during destroy build VM \(exit 1\), after image img-\S+ was saved and logged",
+                     result.stderr), result.stderr
+    assert _still_running(tmp_path) == ""
+
+
+def test_signal_during_the_last_destroy_still_destroys(tmp_path):
+    # The signal arrives while the build's own last step runs, under its
+    # watchdog: the trap finishes the destroy, and no watchdog outlives the
+    # build to kill whatever has its target's PID by then.
+    env, recipe = _build_env(tmp_path)
+    env["FAKE_DESTROY_SLEEP"] = "2"
+    cloud = tmp_path / "bin" / "fake-cloud"
+    cloud.write_text(cloud.read_text() + FAKE_CLOUD_DESTROY)
+    proc = subprocess.Popen(["bash", str(BUILD), str(recipe), "fake"], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        _wait_for(Path(env["CALL_LOG"] + ".destroying").exists, proc, "the destroy started")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=30) == 143
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    assert (tmp_path / "calls.log.destroyed").exists(), "no destroy ran to the end"
+    assert _still_running(tmp_path) == ""
+
+
 # Sourced by the first of two builds (BASH_ENV): it stops between finding the
 # build log missing and writing its header, until $LOG_GO exists.
 PAUSE_AT_NEW_LOG = r'''

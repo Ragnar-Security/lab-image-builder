@@ -32,6 +32,9 @@ _PVE_BLOCK_MIN=8000
 _PVE_BLOCK_MAX=8499
 _PVE_LEFTOVER_MAX=8999
 _PVE_REPLICA_OFFSET=500
+# Connecting is bounded, and a connection whose node stops answering ends
+# after two minutes; a long command that prints nothing is not cut.
+_PVE_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
 # A node name as templates.yaml takes it; the config check uses the same.
 _PVE_NODE_CHARS='[a-z0-9-]+'
 _PVE_SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/sync_template.sh"
@@ -164,7 +167,7 @@ pve() {
   for arg in "$@"; do
     line+="${line:+ }$(_pve_q "$arg")"
   done
-  ssh -n -o BatchMode=yes root@"$PVE_HOST" "$line"
+  ssh -n "${_PVE_SSH_OPTS[@]}" root@"$PVE_HOST" "$line"
 }
 
 _pve_now() { date -u +%Y%m%d%H%M; }
@@ -252,7 +255,7 @@ _pve_leftovers() {
 _pve_guest_exec() {
   local vmid="$1" out
   shift
-  out="$(mutate pve qm guest exec "$vmid" --timeout 120 -- "$@")"
+  capture out mutate pve qm guest exec "$vmid" --timeout 120 -- "$@"
   if [ "$DRY_RUN" != 1 ]; then
     printf '%s' "$out" | _pve_py execok
   fi
@@ -388,7 +391,7 @@ backend_start() {
   # be that size. Checked before anything is cloned. The dry-run placeholder
   # is DISK_GB itself, so the check passes there. The query prints the size in
   # whole GiB ("-" when it is not a whole number) and as Proxmox wrote it.
-  base_disk="$(query "$DISK_GB"$'\t'"${DISK_GB}G" _pve_base_disk_gb "$base")"
+  capture base_disk query "$DISK_GB"$'\t'"${DISK_GB}G" _pve_base_disk_gb "$base"
   IFS=$'\t' read -r base_gb base_written <<<"$base_disk"
   if [ "$base_gb" != "$DISK_GB" ]; then
     hint="build a base of the wanted size (proxmox_base_ubuntu.sh --disk)"
@@ -396,7 +399,7 @@ backend_start() {
     die "proxmox: DISK_GB is ${DISK_GB}G but base template $base has a $base_written disk. Proxmox images take the base template's disk size: $hint"
   fi
 
-  vmid="$(query "$_PVE_BLOCK_MIN" _pve_free_vmid)"
+  capture vmid query "$_PVE_BLOCK_MIN" _pve_free_vmid
   _pve_guard_vmid "$vmid" "$_PVE_BLOCK_MAX"
   # Set before the clone: a clone that fails half-way, leaving a tagged guest,
   # is still destroyed.
@@ -423,7 +426,7 @@ backend_start() {
     BUILD_SSH_USER=builder
   fi
 
-  BUILD_SSH_HOST="$(query build-vm-ip _pve_guest_ip "$vmid")"
+  capture BUILD_SSH_HOST query build-vm-ip _pve_guest_ip "$vmid"
   BUILD_SSH_JUMP="root@$PVE_HOST"
 }
 

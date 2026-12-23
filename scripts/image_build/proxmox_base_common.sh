@@ -16,7 +16,10 @@ MIN_AVAILABLE_KIB=$((16 * 1024 * 1024))
 BLOCK_MIN=8000
 BLOCK_MAX=8499
 REPLICA_OFFSET=500
-SSH_OPTS=(-o BatchMode=yes)
+# Connecting is bounded, and a connection whose node stops answering ends
+# after two minutes; a long command that prints nothing (hashing an ISO, a
+# guest's reboot) is kept alive.
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*" >&2; }

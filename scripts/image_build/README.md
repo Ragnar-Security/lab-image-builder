@@ -51,7 +51,8 @@ and printed.
 The trap holds up when the signal also killed the processes around the
 builder:
 
-- It sends TERM to the in-flight child (the setup `ssh`, an upload `scp`)
+- It sends TERM to the in-flight child (the setup `ssh`, an upload `scp`, a
+  read from the platform that never answers)
   and everything under it (found with `pgrep -P`), waits up to
   `IMAGE_BUILD_CHILD_STOP_SECONDS` (default 20), then KILLs whatever is
   left. The destroy's process tree is killed the same way at its bound.
@@ -65,8 +66,8 @@ builder:
   the exit code still says the build was stopped.
 - It ignores every further HUP, INT and TERM, and so do the tools the destroy
   runs, so a second signal (another Ctrl-C, a signal to the whole process
-  group) cannot cut the destroy short. The trap runs once; the destroy is run
-  once.
+  group) cannot cut the destroy short. The trap runs once, and tries the
+  destroy once.
 - Because it cannot be interrupted, the destroy is bounded instead: after
   `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS` (default 900) it is KILLed, and the
   trap prints one line starting `ERROR: the destroy did not finish` that
@@ -75,6 +76,11 @@ builder:
   finish (an Azure resource-group delete; on AWS, `aws ec2 wait
   instance-terminated`, which gives up after 10 minutes), so do not set the
   bound much lower on those backends.
+
+The destroy at the end of a successful save (step 11) has the same bound. If
+it fails or runs out of time, the trap tries once more; the build then exits 1
+even if that worked, because the image was saved and logged but the
+`templates.yaml` lines were not printed.
 
 To stop a build, signal the `build_image.sh` process itself
 (`kill -TERM <pid>`). Whether it shares a process group with whatever launched
@@ -220,8 +226,9 @@ boot after a reboot, and for the payload upload's retries.
 from.
 `IMAGE_BUILD_CHILD_STOP_SECONDS` (environment, default 20) and
 `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS` (environment, default 900) bound the
-exit trap: how long the running command gets after TERM before KILL, and how
-long the trap's destroy may run (see "What it does").
+end of a build: how long the exit trap gives the running command after TERM
+before KILL, and how long one destroy of the build VM may run, in the trap or
+as the build's last step (see "What it does").
 
 ## Recipe keys
 
@@ -483,7 +490,11 @@ Two optional parts, used by Azure only so far:
 Every function runs with `errexit` in force. A step that may fail must be
 guarded inside the backend. Backends reach a platform only through two
 helpers: `mutate` for anything that creates, changes or deletes, and `query`
-for reads. That is what makes `--dry-run` safe.
+for reads. That is what makes `--dry-run` safe. `backend_start`,
+`backend_save` and `backend_reboot` store a read's output with
+`capture <name> query ...`, not `name="$(query ...)"`: bash handles a signal
+only after a `$(...)` has finished, so a read that hangs would keep the build
+VM alive.
 
 A backend may read these variables the core sets: `RUN_ID`,
 `BUILD_EXPIRES_UTC` (`yyyymmddhhmm`, UTC), `IMAGE_NAME`,
@@ -624,6 +635,10 @@ node-side destroy repeats the tag check before `qm stop` and again before
 when `qm config` says exactly that its config file does not exist,
 `/etc/pve/nodes` is readable, and no node holds the VMID. Any other failure
 to read the config (the cluster filesystem down, say) fails the destroy.
+
+**SSH to the nodes.** Every call gives up connecting after 10 seconds, and
+ends when the node has not answered for 2 minutes. A long command that prints
+nothing (a clone, a dump) is not cut.
 
 The clone command itself writes the build tags. While a clone is still
 running the new guest may not carry them yet (Proxmox holds it locked, as

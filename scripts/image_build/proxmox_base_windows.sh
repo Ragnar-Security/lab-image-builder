@@ -77,8 +77,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=proxmox_base_common.sh
 source "$SCRIPT_DIR/proxmox_base_common.sh"
-# Hashing an ISO or rebooting the guest can be silent for many minutes.
-SSH_OPTS+=(-o ServerAliveInterval=30)
 FILES_DIR="$SCRIPT_DIR/windows_base"
 # Copied onto the run's ISO; autounattend.xml is generated from its .in.
 GUEST_FILES=(firstlogon.ps1 step.ps1 prepare.ps1 windows_update.ps1 cleanup.ps1 finalize.ps1

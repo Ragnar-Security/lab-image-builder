@@ -61,7 +61,8 @@
 #   IMAGE_BUILD_CHILD_STOP_SECONDS  after a signal or a failure, how long the
 #                             running command gets after TERM before KILL
 #                             (default 20).
-#   IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS  how long the exit trap's destroy may
+#   IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS  how long one destroy of the build VM,
+#                             at the end of a build or in the exit trap, may
 #                             run before it is killed (default 900).
 #
 # Setup contract: exit 0 when done; exit 100 when done but the VM needs a
@@ -108,7 +109,9 @@
 # IMAGE_BUILD_RECIPE (recipe path within its repo), DRY_RUN (0|1), every
 # recipe and config key.
 # Helpers a backend uses: mutate <cmd...>, query <placeholder> <cmd...>,
-# die <msg>. Tags on every build resource: image-build=$RUN_ID and
+# die <msg>, and capture <name> <cmd...>, which backend_start, backend_save
+# and backend_reboot use instead of name="$(query ...)": a signal can
+# interrupt it. Tags on every build resource: image-build=$RUN_ID and
 # image-build-expires=$BUILD_EXPIRES_UTC, never lab-playground-site.
 set -euo pipefail
 # Keep errexit inside $(...), where backends are often called.
@@ -142,6 +145,7 @@ DESTROY_TIMEOUT_SECONDS="${IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS:-900}"
 DRY_RUN=0
 QUERY_LIVE=0
 CHILD_PID=""
+WATCHDOG_PID=""
 TMP_DIR=""
 STARTED=0
 DESTROYED=0
@@ -195,7 +199,34 @@ query() {
     printf '%s\n' "$placeholder"
     return 0
   fi
+  run_bg "$@"
+}
+
+# Run a function with errexit in force, whatever the caller's setting.
+strict() {
+  set -e
   "$@"
+}
+
+# capture <name> <cmd...>: name="$(cmd...)" that a signal can interrupt. Bash
+# runs a trap only after a command substitution finishes, so a signal sent to
+# the builder alone would otherwise wait for a hung command, and the build VM
+# would outlive it. Here cmd runs through run_bg with its output in a file.
+# Returns cmd's exit status, with <name> set either way.
+capture() {
+  local __capture_name="$1" __capture_flags="$-" __capture_file __capture_rc
+  shift
+  __capture_file="$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/image-build-read.XXXXXX")"
+  # Not under `||`, where bash would ignore errexit inside cmd (see checked()).
+  set +e
+  run_bg strict "$@" >"$__capture_file"
+  __capture_rc=$?
+  if [[ "$__capture_flags" == *e* ]]; then
+    set -e
+  fi
+  printf -v "$__capture_name" '%s' "$(<"$__capture_file")"
+  rm -f "$__capture_file"
+  return "$__capture_rc"
 }
 
 # POSIX single-quote one string for a remote shell.
@@ -208,19 +239,22 @@ sq() {
 # Decimal, no leading zero (so "08" is not read as octal), at most 9 digits.
 is_posint() { [[ "$1" =~ ^[1-9][0-9]{0,8}$ ]]; }
 
-# Run a backend function in a subshell with errexit in force and leave its
+# Run a backend function in a child with errexit in force and leave its
 # exit status in CHECKED_RC. Call it as a plain statement, never under
 # if/||/&&/!: there bash ignores set -e for the whole function body (even a
 # subshell's own set -e), so a failing step followed by a succeeding one would
 # be masked. For a function whose output is needed, use the same pattern inline:
-#   set +e; out="$(set -e; fn)"; rc=$?; set -e
+#   set +e; capture out fn; rc=$?; set -e
 CHECKED_RC=0
 checked() {
   set +e
-  ( set -e; "$@" )
+  run_bg strict "$@"
   CHECKED_RC=$?
   set -e
 }
+
+# The run's own temporary directory; the exit trap removes it.
+make_tmp_dir() { TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/image-build.XXXXXX")"; }
 
 # Format a Unix time as UTC yyyymmddhhmm (GNU date, then BSD date).
 utc_stamp() {
@@ -531,16 +565,10 @@ boot_id_command() {
 }
 
 # Set BOOT_ID to the boot ID; non-zero if SSH fails or the answer is not one
-# word. The SSH runs through run_bg with its output in a file, not in a
-# command substitution. Bash runs a trap only after a command substitution
-# finishes, so a signal sent to the builder alone would otherwise wait for a
-# hung read.
+# word.
 read_boot_id() {
-  local out="$TMP_DIR/boot-id"
-  BOOT_ID=""
-  run_bg query boot-id-dry-run ssh -n "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$SSH_TARGET" \
-    "$(boot_id_command)" >"$out" || return
-  BOOT_ID="$(<"$out")"
+  capture BOOT_ID query boot-id-dry-run ssh -n "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" \
+    "$SSH_TARGET" "$(boot_id_command)" || { BOOT_ID=""; return 1; }
   BOOT_ID="${BOOT_ID//$'\r'/}"
   [[ "$BOOT_ID" =~ ^[A-Za-z0-9.:-]+$ ]] || { BOOT_ID=""; return 1; }
 }
@@ -669,25 +697,42 @@ kill_tree() {
 # Wait for background process $1 for at most $2 seconds; past that, a watchdog
 # kills it and everything under it with SIGKILL (it may ignore TERM, as every
 # process the cleanup starts does). Leaves its exit status in BOUNDED_RC, and
-# BOUNDED_TIMED_OUT=1 if the watchdog killed it.
+# BOUNDED_TIMED_OUT=1 if the watchdog killed it. A signal can interrupt the
+# wait; the exit trap then stops the watchdog, which must not outlive it.
 BOUNDED_RC=0
 BOUNDED_TIMED_OUT=0
 bounded_wait() {
-  local pid="$1" watchdog wrc=0
+  local pid="$1" wrc=0
   (
+    # A process already gone must not stop the watchdog half-way.
+    set +e
     end=$((SECONDS + $2))
     while [ "$SECONDS" -lt "$end" ]; do sleep 1; done
     kill_tree KILL "$pid"
   ) &
-  watchdog=$!
+  WATCHDOG_PID=$!
   BOUNDED_RC=0
   wait "$pid" 2>/dev/null || BOUNDED_RC=$?
-  kill_tree KILL "$watchdog"
-  wait "$watchdog" 2>/dev/null || wrc=$?
+  kill_tree KILL "$WATCHDOG_PID" || true
+  wait "$WATCHDOG_PID" 2>/dev/null || wrc=$?
+  WATCHDOG_PID=""
   # The watchdog exits 0 only if it reached its deadline.
   BOUNDED_TIMED_OUT=0
   if [ "$wrc" -eq 0 ] && [ "$BOUNDED_RC" -ne 0 ]; then
     BOUNDED_TIMED_OUT=1
+  fi
+}
+
+# Destroy the build VM, at the end of a build or from the exit trap: in a
+# child, for at most DESTROY_TIMEOUT_SECONDS. Leaves the outcome in BOUNDED_RC
+# and BOUNDED_TIMED_OUT, and DESTROYED=1 only if it succeeded.
+bounded_destroy() {
+  strict backend_destroy &
+  CHILD_PID=$!
+  bounded_wait "$CHILD_PID" "$DESTROY_TIMEOUT_SECONDS"
+  CHILD_PID=""
+  if [ "$BOUNDED_RC" -eq 0 ]; then
+    DESTROYED=1
   fi
 }
 
@@ -699,10 +744,15 @@ bounded_wait() {
 # whatever happened to the child (no backend_destroy needs it); the destroy
 # runs for at most DESTROY_TIMEOUT_SECONDS.
 cleanup() {
-  local rc=$? drc=0
+  local rc=$?
   trap '' INT TERM HUP PIPE
   trap - EXIT
   set +e
+  if [ -n "$WATCHDOG_PID" ]; then
+    # TERM, which this one does not ignore: bash reports a KILLed job.
+    kill_tree TERM "$WATCHDOG_PID"
+    WATCHDOG_PID=""
+  fi
   if [ -n "$CHILD_PID" ]; then
     kill_tree TERM "$CHILD_PID"
     bounded_wait "$CHILD_PID" "$CHILD_STOP_SECONDS"
@@ -711,17 +761,14 @@ cleanup() {
     CHILD_PID=""
   fi
   [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+  TMP_DIR=""
   if [ "$STARTED" = 1 ] && [ "$DESTROYED" = 0 ]; then
     cleanup_log "destroying build VM ${BUILD_VM_ID:-(none recorded)}"
-    ( set -e; backend_destroy ) &
-    bounded_wait "$!" "$DESTROY_TIMEOUT_SECONDS"
-    drc=$BOUNDED_RC
-    if [ "$drc" -eq 0 ]; then
-      DESTROYED=1
-    elif [ "$BOUNDED_TIMED_OUT" = 1 ]; then
+    bounded_destroy
+    if [ "$BOUNDED_TIMED_OUT" = 1 ]; then
       cleanup_log "ERROR: the destroy did not finish within ${DESTROY_TIMEOUT_SECONDS}s and was killed. Destroy it by hand: $BACKEND build VM ${BUILD_VM_ID:-(none recorded; find it by tag image-build=$RUN_ID)}"
       [ "$rc" -eq 0 ] && rc=1
-    else
+    elif [ "$DESTROYED" = 0 ]; then
       cleanup_log "WARNING: could not destroy build VM ${BUILD_VM_ID:-?}; run: $PROG --reap $BACKEND"
       [ "$rc" -eq 0 ] && rc=1
     fi
@@ -763,9 +810,10 @@ reap() {
   load_backend "$1"
   load_config
   QUERY_LIVE=1
+  make_tmp_dir
   # backend_leftovers is not called under `||` (see checked()).
   set +e
-  ids="$(set -e; backend_leftovers)"
+  capture ids backend_leftovers
   drc=$?
   set -e
   [ "$drc" -eq 0 ] || die "backend_leftovers failed (exit $drc); nothing was reaped"
@@ -966,7 +1014,7 @@ done
 
 # --- build -----------------------------------------------------------------------
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/image-build.XXXXXX")"
+make_tmp_dir
 ssh-keygen -q -t ed25519 -N '' -C "$RUN_ID" -f "$TMP_DIR/key" </dev/null >/dev/null
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -975,7 +1023,7 @@ fi
 log "run $RUN_ID: $IMAGE_BUILD_RECIPE@$IMAGE_BUILD_COMMIT on $BACKEND -> $IMAGE_NAME (expires $BUILD_EXPIRES_UTC UTC)"
 
 STEP="resolve base"
-BASE_ID="$(backend_resolve_base "$BASE_PATTERN")"
+capture BASE_ID backend_resolve_base "$BASE_PATTERN"
 [ -n "$BASE_ID" ] && [[ "$BASE_ID" != *$'\n'* ]] || die "backend_resolve_base '$BASE_PATTERN' must print exactly one ID (got '$BASE_ID')"
 log "base: $BASE_ID"
 
@@ -1094,9 +1142,15 @@ if [ -n "$CATALOG_DIR" ]; then
   fi
 fi
 
+# The trap tries a destroy that failed here once more, and reports it if it
+# fails again.
 STEP="destroy build VM"
-backend_destroy
-DESTROYED=1
+bounded_destroy
+if [ "$BOUNDED_TIMED_OUT" = 1 ]; then
+  die "the destroy of build VM ${BUILD_VM_ID:-?} did not finish within ${DESTROY_TIMEOUT_SECONDS}s and was killed; trying once more"
+elif [ "$DESTROYED" = 0 ]; then
+  die "the destroy of build VM ${BUILD_VM_ID:-?} failed (exit $BOUNDED_RC); trying once more"
+fi
 
 STEP="templates.yaml"
 log "templates.yaml lines for $IMAGE_NAME:"

@@ -1,0 +1,95 @@
+"""A read that never answers must not keep the build VM alive. On each backend, a
+read made once the build VM exists hangs, and the signal reaches only
+build_image.sh, not the command it runs: the exit trap must run at once and
+destroy the VM. The backends and their fakes are those of the per-backend
+tests."""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.test_image_build import BUILD, SIGNAL_RC, _build_env, _wait_for
+from tests.test_image_build_aws import INSTANCE, _aws_env
+from tests.test_image_build_azure import _azure_env
+from tests.test_image_build_gcp import _gcp_env
+from tests.test_image_build_proxmox import _cluster, _pve_env
+
+
+def _json(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+# backend: (its environment, the tool that hangs, what the hanging read has on
+# its command line, whether the build VM still exists)
+BACKENDS = {
+    "proxmox": (lambda tmp: _pve_env(tmp, _cluster()), "ssh", "network-get-interfaces",
+                lambda tmp: "8000" in _json(tmp / "pve-state.json")["guests"]),
+    "aws": (_aws_env, "aws", "PublicIpAddress",
+            lambda tmp: _json(tmp / "aws-world.json")["instances"][INSTANCE]["state"] != "terminated"),
+    "gcp": (_gcp_env, "gcloud", "natIP",
+            lambda tmp: _json(tmp / "gcp-state.json")["instances"] != {}),
+    "azure": (_azure_env, "az", "publicIps",
+              lambda tmp: _json(tmp / "az-state.json")["groups"] != {}),
+}
+
+
+def _hang(tmp_path: Path, env: dict, tool: str, text: str) -> dict:
+    """The environment in which a `tool` call with `text` in it hangs, once it
+    has marked tmp_path/hung."""
+    bin_dir = tmp_path / "hang"
+    bin_dir.mkdir()
+    wrapper = bin_dir / tool
+    wrapper.write_text(f'''#!/bin/sh
+case "$*" in *{text}*) : > "{tmp_path}/hung"; PATH=/usr/bin:/bin exec sleep 30 ;; esac
+exec "{shutil.which(tool, path=env["PATH"])}" "$@"
+''')
+    wrapper.chmod(0o755)
+    return dict(env, PATH=f"{bin_dir}:{env['PATH']}")
+
+
+def _signal_when_hung(tmp_path: Path, env: dict, args: list, sig) -> tuple:
+    """Run the builder, signal it alone once the read hangs. Returns its exit
+    code, its stderr and the seconds it took to exit."""
+    with (tmp_path / "stderr.txt").open("w") as err:
+        proc = subprocess.Popen(["bash", str(BUILD), *map(str, args)], env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+    try:
+        _wait_for((tmp_path / "hung").exists, proc, "the read hung")
+        started = time.time()
+        proc.send_signal(sig)
+        rc = proc.wait(timeout=60)
+        elapsed = time.time() - started
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    return rc, (tmp_path / "stderr.txt").read_text(), elapsed
+
+
+@pytest.mark.parametrize("backend, sig", [
+    ("proxmox", signal.SIGTERM), ("proxmox", signal.SIGINT), ("proxmox", signal.SIGHUP),
+    ("aws", signal.SIGTERM), ("gcp", signal.SIGTERM), ("azure", signal.SIGTERM),
+], ids=lambda value: getattr(value, "name", value))
+def test_signal_during_a_hung_read_destroys_the_build_vm(tmp_path, backend, sig):
+    make_env, tool, text, vm_exists = BACKENDS[backend]
+    env, recipe = make_env(tmp_path)
+    rc, stderr, elapsed = _signal_when_hung(tmp_path, _hang(tmp_path, env, tool, text), [recipe, backend], sig)
+    assert rc == SIGNAL_RC[sig], stderr
+    assert elapsed < 15, elapsed
+    assert "FAILED during start build VM" in stderr, stderr
+    assert not vm_exists(tmp_path), stderr
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def test_signal_during_a_hung_reap_read_stops_the_reap(tmp_path):
+    env, _recipe = _build_env(tmp_path)
+    rc, stderr, elapsed = _signal_when_hung(tmp_path, _hang(tmp_path, env, "fake-cloud", "leftovers"),
+                                            ["--reap", "fake"], signal.SIGTERM)
+    assert rc == 143, stderr
+    assert elapsed < 15, elapsed
+    assert list((tmp_path / "tmp").iterdir()) == []

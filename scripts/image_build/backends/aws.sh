@@ -175,8 +175,8 @@ backend_start() {
   [[ "$pubkey" =~ $key_re ]] || die "aws: $pubkey_file is not a one-line OpenSSH public key"
 
   # The root volume is sized on the AMI's own root device name.
-  root="$(query /dev/sda1 aws ec2 describe-images --region "$AWS_BUILD_REGION" \
-    --image-ids "$base" --query 'Images[0].RootDeviceName' --output text)"
+  capture root query /dev/sda1 aws ec2 describe-images --region "$AWS_BUILD_REGION" \
+    --image-ids "$base" --query 'Images[0].RootDeviceName' --output text
   [[ "$root" =~ ^/dev/[a-z0-9]+$ ]] || die "aws: cannot read the root device of $base (got '$root')"
 
   specs="$(_aws_tag_specs "instance volume" image-build "$RUN_ID" image-build-expires "$BUILD_EXPIRES_UTC")"
@@ -187,7 +187,8 @@ backend_start() {
   # the CLI's documented single-instance form: it folds all three into the
   # primary network interface (they cannot be combined with
   # --network-interfaces). The client token makes a repeated call a no-op
-  # instead of a second instance.
+  # instead of a second instance. Not `capture`: a signal waits for the reply
+  # (the CLI has its own timeouts), so the instance ID is known to the cleanup.
   iid="$(mutate aws ec2 run-instances --region "$AWS_BUILD_REGION" \
     --image-id "$base" --count 1 --instance-type "$AWS_INSTANCE_TYPE" \
     --subnet-id "$AWS_BUILD_SUBNET_ID" --security-group-ids "$AWS_BUILD_SG_ID" \
@@ -207,8 +208,8 @@ backend_start() {
 
   mutate aws ec2 wait instance-running --region "$AWS_BUILD_REGION" --instance-ids "$iid" \
     --output json >&2
-  host="$(query 192.0.2.10 aws ec2 describe-instances --region "$AWS_BUILD_REGION" \
-    --instance-ids "$iid" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+  capture host query 192.0.2.10 aws ec2 describe-instances --region "$AWS_BUILD_REGION" \
+    --instance-ids "$iid" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text
   [[ "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
     || die "aws: $iid has no public IPv4 address (got '$host'); is $AWS_BUILD_SUBNET_ID a public subnet?"
   BUILD_SSH_HOST="$host"
@@ -235,8 +236,8 @@ backend_save() {
   [[ "$ami" =~ ^ami-[0-9a-z]+$ ]] || die "aws: create-image returned '$ami', not an AMI ID"
   until mutate aws ec2 wait image-available --region "$AWS_BUILD_REGION" --image-ids "$ami" \
     --output json >&2; do
-    state="$(query pending aws ec2 describe-images --region "$AWS_BUILD_REGION" \
-      --image-ids "$ami" --query 'Images[0].State' --output text)"
+    capture state query pending aws ec2 describe-images --region "$AWS_BUILD_REGION" \
+      --image-ids "$ami" --query 'Images[0].State' --output text
     if [ "$state" = available ]; then
       break
     fi

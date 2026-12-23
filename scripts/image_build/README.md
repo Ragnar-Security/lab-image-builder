@@ -212,7 +212,7 @@ reaped). Everything else, including every `DRY-RUN:` line, goes to stderr.
 | Exit | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a problem that the checks before the build found (see "Check a recipe before you build it"), a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, an output that is missing or cannot be read, outputs that could not be completed (the image is good and logged then), no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
+| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a problem that the checks before the build found (see "Check a recipe before you build it"), a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, an output that is missing or cannot be read, outputs that could not be written to the `--outputs` directory (the image is good and logged then), no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
 | 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an `IMAGE_BUILD_LOG_DIR` that is no writable directory, an invalid image name, a config that sets a recipe key, an `--inputs` or `--outputs` directory that is refused (see "Pass files between builds"), or a config the backend's `backend_check_config` rejects. |
 | 129, 130, 143 | Hung up (HUP), interrupted (INT) or terminated (TERM); the trap still ran |
 
@@ -587,23 +587,26 @@ deletes it for you.
 | Read inputs from | `/tmp/image-build/build-inputs/` | `C:\image-build\build-inputs\` |
 
 Both are in the payload directory, so the seal deletes them with it, and a proof
-looks for them in the image.
+looks for them in the image. The seal deletes files, as for any payload; it does
+not overwrite the disk blocks they were in. On a Linux build VM, only the build's
+user and root can read the two directories. On a Windows build VM, the payload
+directory is not private from other accounts of that VM, whatever is in it.
 
 **Names.** `OUTPUTS` and `INPUTS` hold file names, separated by spaces: letters,
-digits, `.`, `_` and `-`, starting with a letter or digit. No paths, no name
-twice (upper and lower case count as the same), and not `IMAGE`. A payload of a
-recipe with one of these keys may not have a `build-inputs` or `build-outputs` of
-its own.
+digits, `.`, `_` and `-`, starting with a letter or digit and not ending with a
+dot. No paths, no name twice (upper and lower case count as the same), and not
+`IMAGE`. A payload of a recipe with one of these keys may not have a
+`build-inputs` or `build-outputs` of its own.
 
 **`--outputs DIR`.** `DIR` must not exist, the directory it goes in must, and it
-may not be inside the recipe's repo. The build creates it before it starts a VM.
+may not be inside the recipe's repo; the build checks this before it starts a VM.
 After verify, and before the seal, it reads the files as root or Administrator.
 Each must be there, be a regular file (no link), and have 1 byte to 1 MiB, or the
 build fails, before anything is saved. In a proof the script may write the files
 again; those are not read.
 
-The files are complete once `DIR` has a file `IMAGE`, which the build writes when
-the image is saved and, with `PROOF`, accepted:
+The build creates `DIR` only when the image is saved and, with `PROOF`, accepted,
+and the build VM is destroyed. It writes the files, and then a file `IMAGE`:
 
 ```
 image=example-dc-abc1234-202601311200
@@ -611,12 +614,21 @@ backend=proxmox
 commit=abc1234
 ```
 
-A build that fails or is stopped before that removes `DIR`: files without an image
-are of no use to anyone. It removes only what it wrote. After a `kill -9`, `DIR`
-stays without `IMAGE`; delete it by hand. If `DIR` cannot be completed although the
-image is good (a full disk, a file deleted during a long proof), the image is
-logged and printed as usual, and the build says that it has no usable outputs and
-exits 1. Then build the image again to get them.
+`IMAGE` says that the files are whole and that this image was saved and accepted.
+It does not say that the build passed to the end: its row in the build log comes
+later. A build that fails or is stopped earlier, even with `kill -9`, makes no
+`DIR`. The files are then only in the build's temporary directory
+(`image-build.*` in `$TMPDIR` or `/tmp`), which every end but a `kill -9` removes.
+
+Two things can go wrong when the image is already good. The image is then logged
+and printed as usual, and the build exits 1, so that a command after `&&` does not
+run:
+
+- `DIR` exists by now. The files go to `DIR.<run ID>`, which the build names. It is
+  as good as `DIR` for `--inputs`.
+- The files cannot be written, for example because the disk is full, or not within
+  15 seconds. The image then has no usable outputs: build it again to get them. If
+  the file system stopped answering, a `DIR` without `IMAGE` may be left; delete it.
 
 **`--inputs DIR`.** The build copies the files when it starts and does not look at
 `DIR` again. It uploads them with every upload of the payload, so they are there

@@ -70,11 +70,11 @@
 #
 # Passing files between builds: a recipe names the files it hands over in OUTPUTS,
 # and its scripts write them to build-outputs in the payload directory. After
-# verify, the build reads them as root or Administrator into the directory given
-# with --outputs, which it creates, for its owner only. Once the image is saved
-# (and accepted, with a proof), a file IMAGE, which says what image the files
-# belong to, completes the directory. Without it they belong to none: a build that
-# ends before that removes them, and no build takes a directory that lacks it.
+# verify, the build reads them as root or Administrator. Once the image is saved
+# (and accepted, with a proof) and the build VM is gone, it creates the directory
+# given with --outputs, for its owner only, and writes the files there. A file
+# IMAGE, which says what image they belong to, comes last: no build takes a
+# directory that lacks it.
 # A recipe that needs such files names them in INPUTS, and the IMAGE_PREFIX they
 # must come from in INPUTS_FROM. Its build takes the directory with --inputs,
 # copies the files before anything starts, and uploads them to build-inputs with
@@ -244,7 +244,7 @@ LOG_STOP_SECONDS=5
 KEEP_PROBE_SECONDS=15
 # The largest file one build hands to another, in bytes.
 HANDOVER_MAX_BYTES=1048576
-# How long one write to the outputs directory, or its removal, may take.
+# How long writing the outputs directory may take.
 OUTPUTS_IO_SECONDS=15
 
 DRY_RUN=0
@@ -284,13 +284,10 @@ CANDIDATE=0
 UNDECIDED=0
 # The directory given with --inputs.
 INPUTS_DIR=""
-# The directory given with --outputs, and 1 while the exit trap has to remove it.
+# The directory given with --outputs, and where the files go if that exists by the
+# time the image is good.
 OUTPUTS_DIR=""
-OUTPUTS_RESERVED=0
-# The file in it that shows that this build made it, and becomes its IMAGE file.
-OUTPUTS_MARK=""
-# The names this build wrote in it.
-OUTPUTS_WRITTEN=""
+OUTPUTS_ELSEWHERE=""
 
 # --- helpers ----------------------------------------------------------------
 
@@ -700,7 +697,7 @@ remote_upload() {
   if [ "$OS_FAMILY" = linux ]; then
     upload_step "$deadline" "create /tmp/image-build" rssh "mkdir -p /tmp/image-build"
     if [ -n "${OUTPUTS:-}" ]; then
-      upload_step "$deadline" "create build-outputs" rssh "mkdir -p /tmp/image-build/build-outputs"
+      upload_step "$deadline" "create build-outputs" rssh "mkdir -p -m 700 /tmp/image-build/build-outputs"
     fi
   else
     upload_step "$deadline" "create C:\\image-build" \
@@ -1046,8 +1043,9 @@ check_file_list() {
   IFS=$' \t\n' read -r -d '' -a names <<<"${!key}" || true
   [ "${#names[@]}" -gt 0 ] || config_error "$key names no file"
   for name in "${names[@]}"; do
-    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
-      || config_error "$key may hold only file names, of letters, digits and ._- and starting with a letter or digit (got '$name')"
+    # Windows drops a dot at the end of a name.
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$name" != *. ]] \
+      || config_error "$key may hold only file names, of letters, digits and ._- , starting with a letter or digit and not ending with a dot (got '$name')"
     lower="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
     [ "$lower" != image ] || config_error "$key may not name '$name': the builder writes a file IMAGE itself"
     [[ "$seen" != *" $lower "* ]] || config_error "$key names '$name' twice"
@@ -1066,12 +1064,15 @@ check_payload_names() {
 
 # Copy what INPUTS names from INPUTS_DIR to the run's temporary directory, from
 # where every upload takes it: the directory may change or go away during a build.
+# A symlink to it is followed once, so that one switched meanwhile cannot mix the
+# files of two.
 # Stop unless a finished build of INPUTS_FROM on this backend wrote the directory,
 # and every file is whole.
 read_inputs() {
-  local dir="${INPUTS_DIR%/}" written image name file copy size
+  local dir written image name file copy size
   local pattern=$'^image=([a-z0-9-]+)\nbackend=([a-z0-9_-]+)\ncommit=[0-9a-f]{7}(-dirty)?$'
-  [ -d "$dir/" ] || config_error "--inputs $INPUTS_DIR is not a directory"
+  dir="$(CDPATH= cd -P -- "$INPUTS_DIR" 2>/dev/null && pwd -P)" \
+    || config_error "--inputs $INPUTS_DIR is not a directory that can be read"
   if [ ! -f "$dir/IMAGE" ] || [ -L "$dir/IMAGE" ]; then
     config_error "--inputs $dir has no IMAGE file, so it is not the --outputs directory of a build that finished"
   fi
@@ -1085,7 +1086,8 @@ read_inputs() {
   fi
   log "inputs from $image"
   make_tmp_dir
-  (umask 077; mkdir -p "$TMP_DIR/inputs/build-inputs")
+  # The archive's file comes first, and tar keeps its mode; so does the copy on the VM.
+  (umask 077; mkdir -p "$TMP_DIR/inputs/build-inputs"; : >"$TMP_DIR/build-inputs.tgz")
   for name in $INPUTS; do
     file="$dir/$name"
     copy="$TMP_DIR/inputs/build-inputs/$name"
@@ -1128,100 +1130,6 @@ check_outputs_dir() {
   OUTPUTS_DIR="${parent%/}/${dir##*/}"
 }
 
-# Run a function that uses OUTPUTS_DIR in a child, for at most OUTPUTS_IO_SECONDS:
-# the file system it is on may stop answering, and neither the build VM nor an
-# image may wait for that. Leaves the outcome in BOUNDED_RC, and returns it.
-outputs_io() {
-  "$@" &
-  CHILD_PID=$!
-  bounded_wait "$CHILD_PID" "$OUTPUTS_IO_SECONDS"
-  CHILD_PID=""
-  return "$BOUNDED_RC"
-}
-
-# The functions below run in outputs_io, and chain every step explicitly.
-# Whoever has another directory at OUTPUTS_DIR by now keeps it: all of them look
-# for OUTPUTS_MARK first, which only the directory this build made has.
-outputs_ours() { [ -f "$OUTPUTS_DIR/$OUTPUTS_MARK" ]; }
-
-make_outputs_dir() {
-  umask 077
-  mkdir -m 700 "$OUTPUTS_DIR" || return
-  # The chmod is for a directory whose default ACL gives new files to others,
-  # whatever the umask.
-  if ! : >"$OUTPUTS_DIR/$OUTPUTS_MARK" || ! chmod 600 "$OUTPUTS_DIR/$OUTPUTS_MARK"; then
-    rm -f "$OUTPUTS_DIR/$OUTPUTS_MARK"
-    rmdir "$OUTPUTS_DIR"
-    return 1
-  fi
-}
-
-# Returns 3 if the file is there already.
-store_output() {
-  local file="$OUTPUTS_DIR/$1"
-  outputs_ours || return
-  if [ -e "$file" ] || [ -L "$file" ]; then
-    return 3
-  fi
-  umask 077
-  set -C
-  cat <"$TMP_DIR/outputs/$1" >"$file" && chmod 600 "$file"
-}
-
-write_image_file() {
-  local name
-  if ! outputs_ours; then
-    echo "$OUTPUTS_DIR is not the directory this build made any more" >&2
-    return 1
-  fi
-  # A proof can take long: the files may have been changed or deleted since.
-  for name in $OUTPUTS; do
-    if ! cmp -s "$TMP_DIR/outputs/$name" "$OUTPUTS_DIR/$name"; then
-      echo "$OUTPUTS_DIR/$name is not what this build wrote any more" >&2
-      return 1
-    fi
-  done
-  if [ -e "$OUTPUTS_DIR/IMAGE" ] || [ -L "$OUTPUTS_DIR/IMAGE" ]; then
-    echo "$OUTPUTS_DIR/IMAGE is there already, and this build did not write it" >&2
-    return 1
-  fi
-  printf 'image=%s\nbackend=%s\ncommit=%s\n' "$IMAGE_NAME" "$BACKEND" "$IMAGE_BUILD_COMMIT" \
-      >"$OUTPUTS_DIR/$OUTPUTS_MARK" \
-    && mv "$OUTPUTS_DIR/$OUTPUTS_MARK" "$OUTPUTS_DIR/IMAGE"
-}
-
-# Remove what this build wrote, and the directory if that leaves it empty.
-# Returns 3 if this build's directory is not there, 4 if nothing is.
-remove_outputs() {
-  local name
-  if [ ! -e "$OUTPUTS_DIR" ] && [ ! -L "$OUTPUTS_DIR" ]; then
-    return 4
-  fi
-  outputs_ours || return 3
-  for name in $OUTPUTS_WRITTEN; do
-    rm -f "$OUTPUTS_DIR/$name"
-  done
-  rm -f "$OUTPUTS_DIR/$OUTPUTS_MARK"
-  rmdir "$OUTPUTS_DIR"
-}
-
-# Create OUTPUTS_DIR, before there is a VM to lose if that fails.
-reserve_outputs() {
-  if [ "$DRY_RUN" = 1 ]; then
-    printf 'DRY-RUN: mkdir -m 700 %s\n' "$OUTPUTS_DIR" >&2
-    return 0
-  fi
-  # A proof has a run ID of its own, so this one is kept.
-  OUTPUTS_MARK=".image.$RUN_ID"
-  # Before it exists: a signal can arrive while it is made. The trap removes
-  # nothing without the mark.
-  OUTPUTS_RESERVED=1
-  if ! outputs_io make_outputs_dir; then
-    OUTPUTS_RESERVED=0
-    die "cannot create $OUTPUTS_DIR (--outputs); nothing was started"
-  fi
-}
-
 # What reads one file on the VM: it prints the size, then the content in base64,
 # between two lines that carry the run ID. Whatever else a profile or a banner
 # prints is outside of them. The size is checked before anything is read.
@@ -1232,19 +1140,19 @@ $ErrorActionPreference = 'Stop'; try { $d = Get-Item -LiteralPath 'C:\image-buil
 EOF
 )"
 
-# Read what OUTPUTS names from the VM into OUTPUTS_DIR. The run's temporary
-# directory keeps a copy, for write_image_file.
+# Read what OUTPUTS names from the VM into the run's temporary directory.
 read_outputs() {
-  local name answer size copy mark="image-build-output $RUN_ID" commands=() command
+  local name answer size copy command mark="image-build-output $RUN_ID"
+  # A proof has a run ID of its own.
+  OUTPUTS_ELSEWHERE="$OUTPUTS_DIR.$RUN_ID"
   (umask 077; mkdir "$TMP_DIR/outputs")
   for name in $OUTPUTS; do
-    commands=()
-    for command in "$OUTPUT_READ_LINUX" "$OUTPUT_READ_WINDOWS"; do
-      command="${command//@NAME@/$name}"
-      command="${command//@MARK@/$mark}"
-      commands+=("${command//@MAX@/$HANDOVER_MAX_BYTES}")
-    done
-    remote_read answer "" "sudo bash -c $(sq "${commands[0]}")" "${commands[1]}" \
+    command="$OUTPUT_READ_LINUX"
+    [ "$OS_FAMILY" = linux ] || command="$OUTPUT_READ_WINDOWS"
+    command="${command//@NAME@/$name}"
+    command="${command//@MARK@/$mark}"
+    command="${command//@MAX@/$HANDOVER_MAX_BYTES}"
+    remote_read answer "" "sudo bash -c $(sq "$command")" "$command" \
       || die "cannot read the output $name from the VM (see above); the image is not saved"
     [ "$DRY_RUN" = 0 ] || continue
     copy="$TMP_DIR/outputs/$name"
@@ -1252,12 +1160,8 @@ read_outputs() {
     if ! decode_output "$mark" "$copy" <<<"$answer" || [ "$(($(wc -c <"$copy")))" != "$size" ]; then
       die "the output $name did not arrive whole; the image is not saved"
     fi
-    OUTPUTS_WRITTEN+=" $name"
-    if ! outputs_io store_output "$name"; then
-      # Not this build's, so not the trap's to remove.
-      [ "$BOUNDED_RC" -ne 3 ] || OUTPUTS_WRITTEN="${OUTPUTS_WRITTEN% *}"
-      die "cannot write $OUTPUTS_DIR/$name; the image is not saved"
-    fi
+    # It may have grown since the VM checked it.
+    [ "$size" -le "$HANDOVER_MAX_BYTES" ] || die "the output $name is larger than $HANDOVER_MAX_BYTES bytes; the image is not saved"
     log "output $name: $size bytes"
   done
 }
@@ -1273,17 +1177,60 @@ decode_output() (
     END { exit state != 2 }' | base64 --decode >"$2"
 )
 
-# Complete OUTPUTS_DIR: the image is good. Returns non-zero if that failed, which
-# leaves the directory to the exit trap.
-publish_outputs() {
-  if [ "$DRY_RUN" = 1 ]; then
-    printf 'DRY-RUN: write %s/IMAGE: image=%s backend=%s commit=%s\n' \
-      "$OUTPUTS_DIR" "$IMAGE_NAME" "$BACKEND" "$IMAGE_BUILD_COMMIT" >&2
+# Create directory $1 and write the files and IMAGE to it. Returns 3 if it cannot
+# be created. Any other failure, and a signal, removes what this wrote. Runs in a
+# child, which the exit trap stops with TERM: that only sets a flag here.
+write_outputs() {
+  local dir="$1" name stopped=0
+  trap 'stopped=1' HUP INT TERM
+  umask 077
+  # The signal must not hide whether this made the directory.
+  (trap '' HUP INT TERM; exec mkdir -m 700 "$dir") || return 3
+  # The chmod is for a parent whose default ACL gives new files to others,
+  # whatever the umask.
+  for name in $OUTPUTS; do
+    [ "$stopped" = 0 ] && cat <"$TMP_DIR/outputs/$name" >"$dir/$name" && chmod 600 "$dir/$name" || stopped=1
+  done
+  if [ "$stopped" = 0 ] \
+      && printf 'image=%s\nbackend=%s\ncommit=%s\n' "$IMAGE_NAME" "$BACKEND" "$IMAGE_BUILD_COMMIT" >"$dir/.image" \
+      && chmod 600 "$dir/.image" && mv "$dir/.image" "$dir/IMAGE" && [ "$stopped" = 0 ]; then
     return 0
   fi
-  outputs_io write_image_file || return
-  OUTPUTS_RESERVED=0
-  log "outputs: $OUTPUTS_DIR"
+  # IMAGE first: it says that the rest is whole.
+  rm -f "$dir/IMAGE" "$dir/.image"
+  for name in $OUTPUTS; do
+    rm -f "$dir/$name"
+  done
+  rmdir "$dir"
+  return 1
+}
+
+# Write the outputs of an image that is good, to OUTPUTS_DIR, or beside it if
+# that cannot be created: something may be there since the build looked. Returns
+# non-zero unless they are in OUTPUTS_DIR. For at most OUTPUTS_IO_SECONDS per
+# directory: the file system may have stopped answering.
+publish_outputs() {
+  local dir
+  if [ "$DRY_RUN" = 1 ]; then
+    printf 'DRY-RUN: write %s to %s, then %s/IMAGE\n' "$OUTPUTS" "$OUTPUTS_DIR" "$OUTPUTS_DIR" >&2
+    return 0
+  fi
+  for dir in "$OUTPUTS_DIR" "$OUTPUTS_ELSEWHERE"; do
+    write_outputs "$dir" &
+    CHILD_PID=$!
+    bounded_wait "$CHILD_PID" "$OUTPUTS_IO_SECONDS"
+    CHILD_PID=""
+    [ "$BOUNDED_RC" -eq 3 ] || break
+  done
+  if [ "$BOUNDED_RC" -ne 0 ]; then
+    log "image $IMAGE_ID is good, but it has no usable outputs: they could not be written to $dir"
+    return 1
+  fi
+  log "outputs: $dir"
+  if [ "$dir" != "$OUTPUTS_DIR" ]; then
+    log "image $IMAGE_ID is good, but its outputs are not in $OUTPUTS_DIR, which this build could not create"
+    return 1
+  fi
 }
 
 # --- cleanup -----------------------------------------------------------------
@@ -1498,8 +1445,7 @@ finish_log() {
 # the run's temporary directory (build key, payload archive) is removed,
 # whatever happened to the child (no backend_destroy needs it); the destroy
 # runs for at most DESTROY_TIMEOUT_SECONDS; an image that was being saved or
-# proven is marked as failed, within the same bound; outputs that belong to no
-# image are removed, within OUTPUTS_IO_SECONDS. With --keep-on-failure, a
+# proven is marked as failed, within the same bound. With --keep-on-failure, a
 # failure that is no signal may leave the VM, and its key, instead (keep_vm).
 # All of it writes to the original stderr, as in a build without a log, so that
 # the log can hold up none of it; stop_log adds the cleanup's lines at the end.
@@ -1559,16 +1505,6 @@ cleanup() {
     if [ "$BOUNDED_RC" -ne 0 ]; then
       cleanup_log "WARNING: could not mark image $IMAGE_NAME as failed; do not use it, and delete it by hand"
     fi
-  fi
-  # After the VM and the image: it may be the directory that stopped the build.
-  if [ "$OUTPUTS_RESERVED" = 1 ]; then
-    outputs_io remove_outputs
-    case "$BOUNDED_RC" in
-      0) cleanup_log "removed $OUTPUTS_DIR, which the build did not complete" ;;
-      3) cleanup_log "left $OUTPUTS_DIR as it is: it is not, or no longer, one that this build has to remove" ;;
-      4) ;;
-      *) cleanup_log "WARNING: could not remove $OUTPUTS_DIR, which the build did not complete; delete it by hand" ;;
-    esac
   fi
   print_timings "$trap_start" "$rc"
   if [ "$rc" -ne 0 ] && [ "$STEP" != startup ]; then
@@ -1914,11 +1850,6 @@ if [ "$CHECK" = 1 ]; then
   exit 0
 fi
 
-if [ -n "${OUTPUTS:-}" ]; then
-  step "reserve outputs"
-  reserve_outputs
-fi
-
 step "start build VM"
 STARTED=1
 backend_start "$RUN_ID" "$BASE_ID" "$TMP_DIR/key.pub"
@@ -2027,12 +1958,16 @@ fi
 
 outputs_failed=0
 if [ -n "${OUTPUTS:-}" ]; then
-  step "publish outputs"
-  if ! publish_outputs; then
-    # No reason to lose the image, or its row in the log.
-    outputs_failed=1
-    log "image $IMAGE_ID is good, but it has no usable outputs: $OUTPUTS_DIR could not be completed"
+  if [ "$DESTROYED" = 0 ]; then
+    # Nothing else may wait for the file system the outputs go to. If this fails,
+    # the end of the build tries again: no reason to lose the image's row in the
+    # log, or its outputs.
+    step "destroy build VM"
+    bounded_destroy
+    [ "$DESTROYED" = 1 ] || log "could not destroy build VM ${BUILD_VM_ID:-?} (exit $BOUNDED_RC); trying again at the end"
   fi
+  step "publish outputs"
+  publish_outputs || outputs_failed=1
 fi
 
 # Append row $1 to the build log, after the header if the log is new. Two
@@ -2084,7 +2019,7 @@ if [ -n "$CATALOG_DIR" ]; then
   fi
 fi
 
-# A proof has destroyed every VM by now.
+# A proof, or a build with outputs, has destroyed every VM by now.
 if [ "$DESTROYED" = 0 ]; then
   step "destroy build VM"
   destroy_vm

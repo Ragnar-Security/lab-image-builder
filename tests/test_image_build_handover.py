@@ -175,7 +175,6 @@ BAD_OUTPUTS = {
 @pytest.mark.parametrize("name", BAD_OUTPUTS)
 def test_missing_output_fails_before_the_seal(tmp_path, name):
     script, says = BAD_OUTPUTS[name]
-    # The first file is good, and is gone all the same.
     env, recipe = _vm_env(tmp_path, verify=f"echo {SECRET} > build-outputs/good\n{script}", OUTPUTS="good pair.env")
     result = _build(env, "--outputs", tmp_path / "handover", recipe, "fake")
     assert result.returncode == 1, result.stderr
@@ -201,6 +200,20 @@ def test_incomplete_read_fails(tmp_path, fault):
     assert not handover.exists()
 
 
+def test_host_refuses_what_is_too_large(tmp_path):
+    # The file grew after the VM had checked its size: the VM sends all of it.
+    env, recipe, handover = _producer(tmp_path)
+    big = tmp_path / "big"
+    big.write_bytes(b"x" * (MAX + 1))
+    _tool(tmp_path / "bin", "sudo", 'case "$*" in *image-build-output*)\n'
+          '  mark=$(printf "%s" "$*" | grep -o "image-build-output ib-[0-9a-f-]*" | head -1)\n'
+          f'  echo "$mark begin {MAX + 1}"; base64 "{big}"; echo "$mark end" ;;\n*) exec "$@" ;; esac\n')
+    result = _build(env, "--outputs", handover, recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    assert f"pair.env is larger than {MAX} bytes" in result.stderr, result.stderr
+    assert "backend_save" not in _calls(tmp_path)
+
+
 # name: (recipe keys, environment)
 FAILED_BUILDS = {
     "verify": ({}, {"FAKE_SSH_FAIL_ON": "./verify.sh"}),
@@ -221,14 +234,12 @@ def test_failed_build_leaves_no_outputs(tmp_path, name):
     assert result.returncode == 1, result.stderr
     assert not handover.exists()
     assert not _build_log(tmp_path).exists()
-    # Their owner learns why it is gone.
-    assert f"removed {handover}" in result.stderr
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=lambda s: s.name)
 @pytest.mark.parametrize("tool, text, proof", [
-    ("ssh", "image-build-output", "off"), ("fake-cloud", "save vm-", "off"), ("fake-cloud", "accept ", "boot")],
-    ids=["read", "save", "accept"])
+    ("ssh", "image-build-output", "off"), ("fake-cloud", "save vm-", "off"), ("fake-cloud", "accept ", "boot"),
+    ("mv", "IMAGE", "off")], ids=["read", "save", "accept", "publish"])
 def test_failed_or_stopped_build_leaves_no_outputs(tmp_path, tool, text, proof, sig):
     env, recipe, handover = _producer(tmp_path, PROOF=proof)
     env = _hang_once(tmp_path, env, tool, text)
@@ -240,122 +251,92 @@ def test_failed_or_stopped_build_leaves_no_outputs(tmp_path, tool, text, proof, 
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
-def test_kill_leaves_a_directory_without_image(tmp_path):
-    env, recipe, handover = _producer(tmp_path)
-    env = _hang_once(tmp_path, env, "fake-cloud", "save vm-")
+def test_nothing_is_made_before_the_image_is_good(tmp_path):
+    # Not even a kill leaves anything where the files were to go.
+    env, recipe, handover = _producer(tmp_path, PROOF="boot")
+    env = _hang_once(tmp_path, env, "fake-cloud", "accept ")
     rc, _, _ = _signal_when_hung(tmp_path, env, ["--outputs", handover, recipe, "fake"], signal.SIGKILL)
     subprocess.run(["pkill", "-KILL", "-f", str(tmp_path)])
     assert rc == -signal.SIGKILL
-    assert SECRET in (handover / "pair.env").read_text() and not (handover / "IMAGE").exists()
-    assert _modes(handover)["handover"] == 0o700
+    assert not handover.exists()
 
 
-# --- what is not this build's stays --------------------------------------------
+# --- a good image whose outputs cannot be written ---------------------------------
 
-def _during_save(tmp_path: Path, script: str, then: str = "exit 1") -> None:
-    """Have the operator run `script` while the image is being saved."""
-    cloud = tmp_path / "bin" / "fake-cloud"
-    cloud.write_text(cloud.read_text().replace(
-        "#!/bin/sh\n", f'#!/bin/sh\ncase "$1" in save) {script}; {then} ;; esac\n'))
-
-
-def test_cleanup_leaves_files_of_others(tmp_path):
-    env, recipe, handover = _producer(tmp_path)
-    _during_save(tmp_path, f'echo mine > "{handover}/notes.txt"')
-    result = _build(env, "--outputs", handover, recipe, "fake")
+def _good_image(tmp_path: Path, result) -> str:
+    """The build failed, but its image is logged and printed as ever."""
     assert result.returncode == 1, result.stderr
-    assert _files(handover) == {"notes.txt": b"mine\n"}
-    assert f"could not remove {handover}" in result.stderr, result.stderr
-
-
-@pytest.mark.parametrize("save", ["exit 1", "true"], ids=["failed-save", "good-save"])
-def test_directory_put_in_its_place_is_left_alone(tmp_path, save):
-    # The operator removed the directory and another build made one there: with
-    # a file of the same name, and not finished yet.
-    env, recipe, handover = _producer(tmp_path)
-    _during_save(tmp_path, f'rm -rf "{handover}"; mkdir "{handover}"; echo other > "{handover}/pair.env"', save)
-    result = _build(env, "--outputs", handover, recipe, "fake")
-    assert result.returncode == 1, result.stderr
-    assert _files(handover) == {"pair.env": b"other\n"}
-    assert f"left {handover} as it is" in result.stderr, result.stderr
-
-
-def test_file_put_in_the_way_is_not_overwritten(tmp_path):
-    handover = tmp_path / "handover"
-    env, recipe = _vm_env(tmp_path, 'echo one > build-outputs/one; cp build-outputs/one build-outputs/two',
-                          f'echo mine > "{handover}/two"', OUTPUTS="one two")
-    result = _build(env, "--outputs", handover, recipe, "fake")
-    assert result.returncode == 1, result.stderr
-    assert "backend_save" not in _calls(tmp_path)
-    assert _files(handover) == {"two": b"mine\n"}
-
-
-def test_directory_made_during_the_checks_is_left_alone(tmp_path):
-    env, recipe, handover = _producer(tmp_path)
-    cloud = tmp_path / "bin" / "fake-cloud"
-    cloud.write_text(cloud.read_text().replace("#!/bin/sh\n", f'#!/bin/sh\n[ "$1" != resolve ] || mkdir "{handover}"\n'))
-    result = _build(env, "--outputs", handover, recipe, "fake")
-    assert result.returncode == 1, result.stderr
-    assert "backend_start" not in _calls(tmp_path) and "backend_destroy" not in _calls(tmp_path)
-    assert handover.is_dir()
-
-
-# --- outputs that cannot be finished, or hold things up --------------------------
-
-# How the operator, or the disk, spoils the directory during the save.
-SPOILED = {
-    "changed": 'echo changed > "{0}/pair.env"',
-    "removed-file": 'rm "{0}/pair.env"',
-    "removed-directory": 'rm -r "{0}"',
-    "image-is-there": 'echo x > "{0}/IMAGE"',
-}
-
-
-@pytest.mark.parametrize("name", SPOILED)
-@pytest.mark.parametrize("proof", ["off", "boot"])
-def test_good_image_without_usable_outputs(tmp_path, name, proof):
-    env, recipe, handover = _producer(tmp_path, PROOF=proof)
-    _during_save(tmp_path, SPOILED[name].format(handover), "true")
-    result = _build(env, "--outputs", handover, recipe, "fake")
-    assert result.returncode == 1, result.stderr
-    # The image is logged and printed as ever, and nothing of it is rejected.
     row = _build_log(tmp_path).read_text().splitlines()[1].split("\t")
     assert result.stdout == f"fake: {{image: {row[2]}, disk_gb: 20}}\n"
     assert _backend_calls(tmp_path, "reject") == []
-    assert re.search(rf"image {row[2]} is good.*no usable outputs", result.stderr), result.stderr
+    assert f"image {row[2]} is good" in result.stderr, result.stderr
     assert result.stderr.splitlines()[-1] == (
         f"[image-build] FAILED during publish outputs (exit 1), after image {row[2]} was saved and logged")
-    assert f"outputs: {handover}\n" not in result.stderr
-    if name == "image-is-there":
-        assert _files(handover) == {"IMAGE": b"x\n"}
+    return row[3]
+
+
+@pytest.mark.parametrize("proof", ["off", "boot"])
+@pytest.mark.parametrize("what", ["directory", "file", "dangling-symlink"])
+def test_outputs_go_elsewhere_if_the_directory_exists_by_now(tmp_path, proof, what):
+    env, recipe, handover = _producer(tmp_path, PROOF=proof)
+    script = {"directory": f'mkdir "{handover}"; echo other > "{handover}/pair.env"', "file": f'echo other > "{handover}"',
+              "dangling-symlink": f'ln -s nothing "{handover}"'}[what]
+    cloud = tmp_path / "bin" / "fake-cloud"
+    cloud.write_text(cloud.read_text().replace("#!/bin/sh\n", f'#!/bin/sh\ncase "$1" in save) {script} ;; esac\n'))
+    result = _build(env, "--outputs", handover, recipe, "fake")
+    image_name = _good_image(tmp_path, result)
+    # Named after the build's run, not a proof's.
+    elsewhere = Path(f"{handover}.{_backend_calls(tmp_path, 'start')[0][0]}")
+    assert SECRET in (elsewhere / "pair.env").read_text()
+    assert _image_file(elsewhere)["image"] == image_name
+    assert _modes(elsewhere) == {elsewhere.name: 0o700, "pair.env": 0o600, "IMAGE": 0o600}
+    assert str(elsewhere) in result.stderr
+    if what == "directory":
+        assert _files(handover) == {"pair.env": b"other\n"}
+    elif what == "file":
+        assert handover.read_text() == "other\n"
     else:
-        assert not handover.exists()
+        assert handover.is_symlink() and not handover.exists()
 
 
-@pytest.mark.parametrize("tool, text", [("mv", "IMAGE"), ("rmdir", "handover")])
-def test_stalled_directory_holds_up_neither_vm_nor_image(tmp_path, tool, text):
-    # The file system under the directory stops answering: when IMAGE is
-    # written, or when a failed build removes what it had.
-    env, recipe, handover = _producer(tmp_path, PROOF="boot")
-    if tool == "rmdir":
-        env["FAKE_PROOF_RESULT"] = "failed\nssh is on"
+@pytest.mark.parametrize("tool, text", [("mkdir", "handover"), ("chmod", "ca.bin"), ("mv", "IMAGE")])
+def test_good_image_without_usable_outputs(tmp_path, tool, text):
+    # As on a full disk: the directory, a file in it, or IMAGE cannot be written.
+    env, recipe, handover = _producer(tmp_path, {"pair.env": b"1", "ca.bin": BINARY})
     real = shutil.which(tool)
-    _tool(tmp_path / "bin", tool, f'case "$*" in *{text}*)\n'
+    _tool(tmp_path / "bin", tool, f'case "$*" in *{text}*) exit 1 ;; esac\nexec {real} "$@"\n')
+    result = _build(env, "--outputs", handover, recipe, "fake")
+    _good_image(tmp_path, result)
+    assert "no usable outputs" in result.stderr
+    assert f"outputs: {handover}" not in result.stderr
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith("handover")] == []
+
+
+@pytest.mark.parametrize("proof, vms", [("off", 1), ("boot", 2)])
+def test_stalled_directory_holds_up_neither_vm_nor_image(tmp_path, proof, vms):
+    # The file system under the directory stops answering when IMAGE is written.
+    env, recipe, handover = _producer(tmp_path, PROOF=proof)
+    _tool(tmp_path / "bin", "mv", 'case "$*" in *IMAGE*)\n'
                                   '  echo "stalled" >> "$CALL_LOG"; trap "" TERM; PATH=/usr/bin:/bin\n'
-                                  f'  sleep 100; exit 1 ;;\nesac\nexec {real} "$@"\n')
+                                  f'  sleep 100; exit 1 ;;\nesac\nexec {shutil.which("mv")} "$@"\n')
+    result = _build(env, "--outputs", handover, recipe, "fake")
+    _good_image(tmp_path, result)
+    before, after = _calls(tmp_path).split("stalled\n")
+    assert before.count("fake-cloud destroy vm-") == vms and "fake-cloud destroy" not in after
+    assert "no usable outputs" in result.stderr
+    assert not (handover / "IMAGE").exists()
+
+
+def test_failed_destroy_costs_neither_log_nor_outputs(tmp_path):
+    # Without a proof, the VM is destroyed before the outputs are written. The end
+    # of the build tries again, as it does without outputs.
+    env, recipe, handover = _producer(tmp_path)
+    env["FAKE_FAIL"] = "backend_destroy"
     result = _build(env, "--outputs", handover, recipe, "fake")
     assert result.returncode == 1, result.stderr
-    calls = _calls(tmp_path)
-    before, after = calls.split("stalled\n")
-    assert before.count("fake-cloud destroy vm-") == 2 and after.count("fake-cloud destroy") == 0, calls
-    assert not (handover / "IMAGE").exists()
-    if tool == "mv":
-        assert "no usable outputs" in result.stderr
-        assert len(_build_log(tmp_path).read_text().splitlines()) == 2
-        assert not handover.exists()
-    else:
-        assert before.count("fake-cloud reject ") == 1, calls
-        assert f"could not remove {handover}" in result.stderr
+    assert len(_build_log(tmp_path).read_text().splitlines()) == 2
+    assert _image_file(handover)["image"] == _backend_calls(tmp_path, "save")[0][0]
+    assert re.search(r"FAILED during destroy build VM \(exit 1\), after image \S+ was saved and logged", result.stderr)
 
 
 def test_outputs_survive_a_failed_build_log(tmp_path):
@@ -380,7 +361,7 @@ def _refused(tmp_path: Path, result, says: str) -> None:
 
 @pytest.mark.parametrize("outputs", [
     "../pair.env", "sub/pair.env", ".hidden", "-rf", "a.env 'b c'", "a;b", "a.env a.env", "IMAGE", "a.env image",
-    "a.env A.env", "*", " ", "a.env\n$(id)"])
+    "a.env A.env", "a.env.", "*", " ", "a.env\n$(id)"])
 def test_output_names_refused(tmp_path, outputs):
     env, recipe, handover = _producer(tmp_path, outputs=outputs)
     _refused(tmp_path, _build(env, "--outputs", handover, recipe, "fake"), "OUTPUTS")
@@ -541,14 +522,28 @@ def test_inputs_are_uploaded_beside_the_payload(tmp_path):
 def test_inputs_contents_are_never_printed(tmp_path):
     handover = _handover(tmp_path / "handover", {"pair.env": SECRET.encode()})
     env, recipe = _consumer(tmp_path)
-    # The archive as it leaves the build host: only its owner may read it.
-    scp = tmp_path / "bin" / "scp"
-    scp.write_text(scp.read_text() + 'case "$src" in */build-inputs.tgz) stat -c "%a" "$(dirname "$src")" '
-                                     '"$(dirname "$src")"/inputs/build-inputs/* >> "$CALL_LOG.modes" ;; esac\n')
     result = _build(env, "--inputs", handover, recipe, "fake")
     assert result.returncode == 0, result.stderr
     assert SECRET not in result.stdout + result.stderr + _calls(tmp_path)
-    assert Path(env["CALL_LOG"] + ".modes").read_text() == "700\n600\n"
+
+
+def test_files_are_private_on_the_build_host_and_the_vm(tmp_path):
+    handover = _handover(tmp_path / "handover", {"pair.env": SECRET.encode()})
+    modes = tmp_path / "modes"
+    env, recipe = _consumer(tmp_path, f'stat -c "%n %a" build-inputs build-inputs/pair.env build-outputs >> "{modes}"\n'
+                                      "echo x > build-outputs/x", OUTPUTS="x")
+    # The archive and its copy on the VM, and the directory it is made from.
+    scp = tmp_path / "bin" / "scp"
+    scp.write_text(scp.read_text() + 'case "$src" in */build-inputs.tgz)\n'
+                                     '  cd "$(dirname "$src")" && stat -c "%n %a" . build-inputs.tgz inputs/build-inputs/* '
+                                     f'"$FAKE_VM/build-inputs.tgz" >> "{modes}" ;; esac\n')
+    result = subprocess.run(["bash", "-c", 'umask 022; exec bash "$@"', "-", str(IMAGE_BUILD / "build_image.sh"), "--inputs",
+                             str(handover), "--outputs", str(tmp_path / "next"), str(recipe), "fake"],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert modes.read_text().splitlines() == [
+        ". 700", "build-inputs.tgz 600", "inputs/build-inputs/pair.env 600", f"{env['FAKE_VM']}/build-inputs.tgz 600",
+        "build-inputs 700", "build-inputs/pair.env 600", "build-outputs 700"]
 
 
 def test_inputs_are_uploaded_again_after_a_reboot(tmp_path):
@@ -721,6 +716,20 @@ def test_inputs_are_read_once(tmp_path):
     assert _files(tmp_path / "seen.verify.2") == {"pair.env": BINARY}
 
 
+def test_inputs_come_from_one_directory(tmp_path):
+    # A symlink that is switched while the build reads what it names.
+    old = _handover(tmp_path / "old", {"pair.env": b"old"})
+    new = _handover(tmp_path / "new", {"pair.env": b"new"}, image=f"{PREFIX}-abc1234-202612231000")
+    (tmp_path / "current").symlink_to(old)
+    env, recipe = _consumer(tmp_path)
+    _tool(tmp_path / "bin", "head", f'exec 3<&0; {shutil.which("head")} "$@" <&3; ln -sfn "{new}" "{tmp_path}/current"\n')
+    result = _build(env, "--inputs", tmp_path / "current", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "current").resolve() == new
+    assert f"inputs from {FROM}\n" in result.stderr
+    assert _files(tmp_path / "seen.setup.1") == {"pair.env": b"old"}
+
+
 def test_builds_share_one_directory(tmp_path):
     # Two recipes take the same file, and one of them another one as well.
     files = {"pair.env": BINARY, "ca.crt": b"a certificate\n"}
@@ -778,7 +787,8 @@ def _record(tmp_path: Path) -> str:
             env, recipe = _build_env(sub, os_family, PROOF="verify", PAYLOAD_EXCLUDE="packer *.iso")
             result = _build(env, *options, recipe, "fake")
             assert result.returncode == 0, result.stderr
-            text = _normalised("\n".join([_calls(sub), result.stderr, result.stdout]), sub)
+            log = _build_log(sub).read_text() if not options else ""
+            text = _normalised("\n".join([_calls(sub), result.stderr, result.stdout, log]), sub)
             # Nor how long a step took, or whether the cleanup took a second.
             text = re.sub(r"\b\d+:\d\d:\d\d\b", "<time>", re.sub(r".*  cleanup\n", "", text))
             record.append(f"# {os_family} {' '.join(options)}".rstrip() + "\n" + text)

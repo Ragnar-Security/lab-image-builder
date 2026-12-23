@@ -95,6 +95,9 @@ backend_templates_yaml proven-img-example-lab-linux-abc1234-<minute>
 
 fake: {image: proven-img-example-lab-linux-abc1234-<minute>, disk_gb: 20}
 
+date	backend	image_id	image_name	base_id	recipe	commit	verify
+<date>	fake	proven-img-example-lab-linux-abc1234-<minute>	example-lab-linux-abc1234-<minute>	base-1234	labs/demo/recipe.env	abc1234	pass
+
 # linux --dry-run
 git -C <tmp>/course/labs/demo rev-parse --show-toplevel
 git -C <tmp>/course/labs/demo rev-parse --show-prefix
@@ -184,6 +187,7 @@ DRY-RUN: append to <tmp>/course/coursework/deploy/image-build/BUILD-LOG.tsv: <da
 [image-build]   <time>  total
 
 fake: {image: proven-img-example-lab-linux-abc1234-<minute>, disk_gb: 20}
+
 
 # windows
 git -C <tmp>/course/labs/demo rev-parse --show-toplevel
@@ -283,6 +287,9 @@ backend_templates_yaml proven-img-example-lab-windows-abc1234-<minute>
 
 fake: {image: proven-img-example-lab-windows-abc1234-<minute>, disk_gb: 20}
 
+date	backend	image_id	image_name	base_id	recipe	commit	verify
+<date>	fake	proven-img-example-lab-windows-abc1234-<minute>	example-lab-windows-abc1234-<minute>	base-1234	labs/demo/recipe.env	abc1234	pass
+
 # windows --dry-run
 git -C <tmp>/course/labs/demo rev-parse --show-toplevel
 git -C <tmp>/course/labs/demo rev-parse --show-prefix
@@ -373,3 +380,4 @@ DRY-RUN: append to <tmp>/course/coursework/deploy/image-build/BUILD-LOG.tsv: <da
 [image-build]   <time>  total
 
 fake: {image: proven-img-example-lab-windows-abc1234-<minute>, disk_gb: 20}
+

@@ -702,11 +702,10 @@ kill_tree() {
 BOUNDED_RC=0
 BOUNDED_TIMED_OUT=0
 bounded_wait() {
-  local pid="$1" wrc=0
+  local pid="$1" end=$((SECONDS + $2))
   (
     # A process already gone must not stop the watchdog half-way.
     set +e
-    end=$((SECONDS + $2))
     while [ "$SECONDS" -lt "$end" ]; do sleep 1; done
     kill_tree KILL "$pid"
   ) &
@@ -714,11 +713,12 @@ bounded_wait() {
   BOUNDED_RC=0
   wait "$pid" 2>/dev/null || BOUNDED_RC=$?
   kill_tree KILL "$WATCHDOG_PID" || true
-  wait "$WATCHDOG_PID" 2>/dev/null || wrc=$?
+  wait "$WATCHDOG_PID" 2>/dev/null || true
   WATCHDOG_PID=""
-  # The watchdog exits 0 only if it reached its deadline.
+  # By the clock, not by the watchdog's exit status: its target can be gone,
+  # and the watchdog itself killed just above, before it has finished.
   BOUNDED_TIMED_OUT=0
-  if [ "$wrc" -eq 0 ] && [ "$BOUNDED_RC" -ne 0 ]; then
+  if [ "$SECONDS" -ge "$end" ] && [ "$BOUNDED_RC" -ne 0 ]; then
     BOUNDED_TIMED_OUT=1
   fi
 }

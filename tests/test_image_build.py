@@ -1297,6 +1297,30 @@ def test_concurrent_first_builds_both_get_a_log_row(tmp_path):
     assert [p.name for p in _build_log(tmp_path).parent.iterdir()] == ["BUILD-LOG.tsv"]
 
 
+# Sourced by the builder (BASH_ENV): a pause after each KILL. The watchdog
+# kills the hung tool first, so its target ends, and the builder goes on,
+# before the watchdog has finished.
+SLOW_KILL = r'''
+kill() {
+  local rc=0
+  builtin kill "$@" || rc=$?
+  [ "$1" != -KILL ] || PATH=/usr/bin:/bin command sleep 0.5
+  return "$rc"
+}
+'''
+
+
+def test_hung_destroy_is_named_when_its_target_ends_before_the_watchdog(tmp_path):
+    hook = tmp_path / "slow-kill.sh"
+    hook.write_text(SLOW_KILL)
+    rc, _calls_text, stderr, _ = _signalled_build(
+        tmp_path, [signal.SIGTERM], log_reader_dead=False, group=False,
+        env_extra={"FAKE_DESTROY_HANG": "1", "IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS": "2",
+                   "BASH_ENV": str(hook)})
+    assert rc == 143, stderr
+    assert "ERROR: the destroy did not finish within 2s and was killed. Destroy it by hand" in stderr, stderr
+
+
 def test_pgrep_required_before_anything_starts(tmp_path):
     # Without pgrep the trap could not find a stopped command's descendants,
     # so a build or a reap is refused before it creates or destroys anything.

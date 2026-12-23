@@ -739,8 +739,9 @@ VMID outside its block, and `sync_template.sh`'s optional fifth argument
 
 `--reap proxmox` lists only non-template VMs on `PVE_NODE` and
 `PVE_REPLICA_NODE` in `8000`-`8999` that meet the criteria in "What a destroy
-or a reap will delete". If the replica node does not answer, the build node's
-are still reaped, and the exit code is 1. The
+or a reap will delete". A VM whose config cannot be read, because it is gone
+by then or its node does not answer, is reported and skipped; the others are
+still reaped, and the exit code is 1. The
 node-side destroy repeats the tag check before `qm stop` and again before
 `qm destroy`, and refuses a template. It treats a VM as already gone only
 when `qm config` says exactly that its config file does not exist,

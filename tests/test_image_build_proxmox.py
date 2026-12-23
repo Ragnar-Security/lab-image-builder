@@ -1510,14 +1510,21 @@ def test_reap_reports_an_unreachable_replica_node(tmp_path):
     assert set(_state(tmp_path)) == {*_cluster(), "8004", "8005", "8501", "8502"}
 
 
-def test_reap_goes_on_when_one_config_on_the_replica_node_is_unreadable(tmp_path):
-    # A VM listed there that is gone when it is read: what was listed before it
-    # is reaped, and the exit code says the list was not complete.
-    env, _recipe = _pve_env(tmp_path, _cluster(**BOTH_NODES))
-    env["FAKE_PVE_FAIL"] = "pve2 pvesh get /nodes/pve2/qemu/8005/config"
+@pytest.mark.parametrize("fail", ["pve pvesh get /nodes/pve/qemu/8003/config",
+                                  "pve2 pvesh get /nodes/pve2/qemu/8004/config"], ids=["build", "replica"])
+def test_reap_skips_a_vm_whose_config_is_unreadable(tmp_path, fail):
+    # A VM that is gone when its turn comes (another reap took it) must not
+    # hide those listed after it, on its node or on the other one. The exit
+    # code says that the list was not complete.
+    guests = dict(BOTH_NODES, **{"8006": _guest("pve", "later", status="running", description=EXPIRED),
+                                 "8007": _guest("pve2", "later", status="running", description=EXPIRED)})
+    env, _recipe = _pve_env(tmp_path, _cluster(**guests))
+    env["FAKE_PVE_FAIL"] = fail
     result = _build(env, "--reap", "proxmox")
     assert result.returncode == 1, result.stderr
-    assert result.stdout.splitlines() == ["destroyed 8003", "destroyed 8004"]
+    skipped = fail.split("/")[-2]
+    assert result.stdout.splitlines() == [f"destroyed {v}" for v in ("8003", "8006", "8004", "8007") if v != skipped]
+    assert f"cannot read the config of VM {skipped} on {fail.split()[0]}; skipping it" in result.stderr
 
 
 def test_reap_with_one_node_for_both_roles(tmp_path):

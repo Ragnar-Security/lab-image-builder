@@ -285,10 +285,11 @@ _pve_guest_ip() {
 
 # On both nodes: a proof of the replica runs on the replica node. The build
 # node lists the whole cluster, but each config is read on the node that holds
-# the VM, as the destroy will read it. Whatever fails ends the list, so the
-# build node's leftovers, listed first, do not depend on the other node.
+# the VM, as the destroy will read it. A VM whose config cannot be read (it is
+# gone by now, or its node does not answer) is reported and skipped, so that it
+# does not hide the others; the result is then a failure all the same.
 _pve_leftovers() {
-  local now resources sides=(build) side ids vmid cfg rc
+  local now resources sides=(build) side ids vmid cfg rc failed=0
   now="$(_pve_now)"
   _pve_use_node build
   resources="$(_pve_resources)"
@@ -299,19 +300,21 @@ _pve_leftovers() {
     _pve_use_node "$side"
     ids="$(printf '%s' "$resources" | _pve_py inrange "$(_pve_here NODE)" "$_PVE_BLOCK_MIN" "$_PVE_LEFTOVER_MAX")"
     for vmid in $ids; do
-      cfg="$(_pve_config "$vmid")" || {
-        echo "proxmox: cannot read the config of VM $vmid on $(_pve_here NODE)" >&2
-        return 1
-      }
       rc=0
-      printf '%s' "$cfg" | _pve_py expired "$now" || rc=$?
+      cfg="$(_pve_config "$vmid")" || rc=2
+      if [ "$rc" -eq 0 ]; then
+        printf '%s' "$cfg" | _pve_py expired "$now" || rc=$?
+      fi
       case "$rc" in
         0) printf '%s\n' "$vmid" ;;
         1) ;;
-        *) return "$rc" ;;
+        *)
+          echo "proxmox: cannot read the config of VM $vmid on $(_pve_here NODE); skipping it" >&2
+          failed=1 ;;
       esac
     done
   done
+  return "$failed"
 }
 
 # The node that holds VMID $1, or nothing.

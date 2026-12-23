@@ -17,6 +17,8 @@
 # boot ID), run verify,
 # seal (the matching seal script from this directory), save and log the image,
 # optionally write a pending catalog entry, then destroy the build VM.
+# With PROOF set, the saved image is only a candidate until a copy of it has
+# booted and passed (see "Proof" below).
 # A trap destroys the build VM
 # on every exit, so a failed or interrupted build leaves nothing running, even
 # when the signal also killed the reader of stderr (see cleanup). Only a
@@ -30,6 +32,20 @@
 #
 # Stdout carries only the templates.yaml lines (or, for --reap, the reaped
 # IDs); everything else goes to stderr.
+#
+# Proof (PROOF=verify or boot): the build VM is destroyed right after the save,
+# and a second VM, with a run ID, an expiry and a key of its own, is started
+# from the saved image. Only one VM exists at a time, so the exit trap and
+# --reap treat it as they treat a build VM. In the copy, a guest script
+# (proof_open_linux.sh or proof_open_windows.ps1) first reports what the image
+# should not have carried and then opens SSH for the proof's key. The proof
+# fails on any such finding, when SSH does not answer, and when the copy
+# presents a host key of the build VM. PROOF=verify then uploads the payload
+# again and runs PROOF_SCRIPT; setup never runs in a proof, which would repair
+# what it is there to find. If the backend makes a second copy of the image,
+# that copy gets a boot proof too. Only then is the image accepted, logged and
+# printed. On any failure or signal before that, the image is kept, marked as
+# failed, and the command that deletes it is printed.
 #
 # Inputs:
 #   config.env  next to this script, or $IMAGE_BUILD_CONFIG. Untracked: it
@@ -48,7 +64,11 @@
 #               always uses DISK_GB), PAYLOAD_EXCLUDE (space-separated tar
 #               --exclude globs), LAB_VALUES (no; yes installs the
 #               per-deployment values receiver, guest/lab-values or
-#               guest/lab-values.ps1, before setup). BASE_<BACKEND> is
+#               guest/lab-values.ps1, before setup), PROOF (off; verify or
+#               boot proves the saved image, see "Proof"), PROOF_SCRIPT
+#               (VERIFY; the script a PROOF=verify runs, relative to
+#               PAYLOAD_DIR, for a VERIFY that cannot run in a finished
+#               image). BASE_<BACKEND> is
 #               required for the backend named (BASE_AZURE only when
 #               building on azure).
 #               PAYLOAD_DIR is relative to the recipe; SETUP and VERIFY are
@@ -101,17 +121,38 @@
 #                               100, instead of the core's in-guest reboot
 #                               command. The core then waits for a new boot
 #                               ID over SSH either way.
+# For a proof. A backend that lacks one of the first three refuses a recipe
+# with PROOF set (exit 2):
+#   backend_prove_start <run_id> <image_ref> <pubkey_file> <open_script_file>
+#                               starts a VM from the saved image and sets what
+#                               backend_start sets. It has the open script run
+#                               in the VM as root or SYSTEM, before anything
+#                               else touches it. The script is complete: its
+#                               arguments, the public key among them, are
+#                               filled in.
+#   backend_accept <image_name> makes the candidate an image other builds may
+#                               use and sets the final IMAGE_ID.
+#   backend_reject <image_name> <step>
+#                               marks the candidate as failed, and prints on
+#                               stderr the command that deletes it. Runs in the
+#                               exit trap, in a child, after the VM is gone;
+#                               must succeed when nothing was saved.
+#   backend_replicate           optional: copies the candidate and sets
+#                               REPLICA_REF to the copy, which is then proven.
+# With PROOF set, CANDIDATE is 1 from before backend_save. backend_save must
+# then leave the image in a form no backend_resolve_base picks.
 # The base pattern passed to backend_resolve_base is the recipe's
 # BASE_<BACKEND> (BASE_PROXMOX, BASE_AWS, BASE_GCP, BASE_AZURE).
 # Variables a backend may read: RUN_ID (ib-<yyyymmddhhmm>-<16 hex>; builds
 # started before 2026-11-14 used 4 hex, which every reap still accepts),
-# BUILD_EXPIRES_UTC (yyyymmddhhmm, UTC), IMAGE_NAME, IMAGE_BUILD_COMMIT,
+# BUILD_EXPIRES_UTC (yyyymmddhhmm, UTC; a proof VM has its own of both),
+# CANDIDATE (0|1), IMAGE_NAME, IMAGE_BUILD_COMMIT,
 # IMAGE_BUILD_RECIPE (recipe path within its repo), DRY_RUN (0|1), every
 # recipe and config key.
 # Helpers a backend uses: mutate <cmd...>, query <placeholder> <cmd...>,
-# die <msg>, and capture <name> <cmd...>, which backend_start, backend_save
-# and backend_reboot use instead of name="$(query ...)": a signal can
-# interrupt it. Tags on every build resource: image-build=$RUN_ID and
+# die <msg>, and capture <name> <cmd...>, which backend_start, backend_save,
+# backend_reboot and the proof functions use instead of name="$(query ...)": a
+# signal can interrupt it. Tags on every build resource: image-build=$RUN_ID and
 # image-build-expires=$BUILD_EXPIRES_UTC, never lab-playground-site.
 set -euo pipefail
 # Keep errexit inside $(...), where backends are often called.
@@ -123,9 +164,11 @@ PROG="build_image.sh"
 RECIPE_REQUIRED=(IMAGE_PREFIX OS_FAMILY PAYLOAD_DIR SETUP VERIFY BASE_PROXMOX BASE_AWS BASE_GCP
                  DISK_GB AWS_INSTANCE_TYPE GCP_MACHINE_TYPE PVE_MEMORY_MB PVE_CORES)
 RECIPE_OPTIONAL=(SETUP_PASSES KEEP_SSH GCP_IMAGE_FAMILY AZURE_VM_SIZE AWS_DISK_GB GCP_DISK_GB AZURE_DISK_GB
-                 PAYLOAD_EXCLUDE LAB_VALUES)
+                 PAYLOAD_EXCLUDE LAB_VALUES PROOF PROOF_SCRIPT)
 BACKEND_FUNCTIONS=(backend_check_config backend_resolve_base backend_start backend_save
                    backend_destroy backend_leftovers backend_destroy_id backend_templates_yaml)
+# What a backend also needs before a recipe may set PROOF.
+PROOF_FUNCTIONS=(backend_prove_start backend_accept backend_reject)
 # The build log, relative to the recipe repo's root. It is excluded from the
 # dirty check, so one recipe can be built on several backends before the
 # log is committed.
@@ -157,6 +200,12 @@ BUILD_SSH_HOST=""
 BUILD_SSH_USER=""
 BUILD_SSH_JUMP=""
 IMAGE_ID=""
+REPLICA_REF=""
+# 1: what backend_save saves is only a candidate, to be proven.
+CANDIDATE=0
+# 1 from the start of the save until the image is accepted: the exit trap
+# rejects it.
+UNDECIDED=0
 
 # --- helpers ----------------------------------------------------------------
 
@@ -445,6 +494,31 @@ upload_give_up() {
   die "payload upload: $2 still lost its SSH connection (exit 255) after ${SSH_WAIT_SECONDS}s; giving up"
 }
 
+# remote_read <name> <placeholder> <linux command> <PowerShell command>: set
+# <name> to what the command prints on the VM. A read changes nothing, so one
+# whose connection failed (exit 255) is run again until SSH_WAIT_SECONDS have
+# passed. Returns ssh's exit status.
+remote_read() {
+  local __read_name="$1" __read_placeholder="$2" __read_command="$3" __read_rc
+  local __read_deadline=$((SECONDS + SSH_WAIT_SECONDS))
+  if [ "$OS_FAMILY" = windows ]; then
+    __read_command="powershell -NoProfile -ExecutionPolicy Bypass -Command \"$4\""
+  fi
+  while :; do
+    __read_rc=0
+    capture "$__read_name" query "$__read_placeholder" \
+      ssh -n "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$SSH_TARGET" "$__read_command" || __read_rc=$?
+    if [ "$__read_rc" -ne 255 ] || [ "$SECONDS" -ge "$__read_deadline" ]; then
+      break
+    fi
+    log "a read from $SSH_TARGET lost its SSH connection (exit 255); retrying in ${SSH_POLL_SECONDS}s"
+    run_bg sleep "$SSH_POLL_SECONDS"
+  done
+  # Windows ends its lines with CR LF.
+  printf -v "$__read_name" '%s' "${!__read_name//$'\r'/}"
+  return "$__read_rc"
+}
+
 # Upload a directory's contents to /tmp/image-build (Linux) or C:\image-build
 # (Windows), minus PAYLOAD_EXCLUDE. Extracted as the SSH user, so the seal
 # script can be copied in later. Each remote step may be retried (upload_step),
@@ -671,6 +745,108 @@ remote_seal() {
   fi
 }
 
+# --- proof ---------------------------------------------------------------------
+
+# read_host_keys <name>: set <name> to the VM's public SSH host keys, one
+# "<type> <key>" per line. The comment is left out: it names the host, which
+# can differ where the key does not.
+read_host_keys() {
+  local __host_keys
+  remote_read __host_keys "ssh-ed25519 $RUN_ID" 'cat /etc/ssh/ssh_host_*_key.pub' \
+    'Get-Content C:\ProgramData\ssh\ssh_host_*_key.pub' \
+    || die "cannot read the SSH host keys of $SSH_TARGET"
+  __host_keys="$(awk 'NF >= 2 { print $1, $2 }' <<<"$__host_keys")"
+  [ -n "$__host_keys" ] || die "$SSH_TARGET has no SSH host keys"
+  printf -v "$1" '%s' "$__host_keys"
+}
+
+# Write the guest script that opens a copy of the image to file $1, with its
+# arguments filled in: backends hand it to a platform that runs a script as
+# text and takes no arguments for it.
+write_open_script() {
+  local key keep=""
+  key="$(<"$TMP_DIR/key.pub")"
+  if [ "$OS_FAMILY" = linux ]; then
+    {
+      printf '#!/usr/bin/env bash\nset -- %s %s %s\n' "$(sq "$BUILD_RUN_ID")" "$KEEP_SSH" "$(sq "$key")"
+      cat "$SCRIPT_DIR/proof_open_linux.sh"
+    } >"$1"
+  else
+    if [ "$KEEP_SSH" = yes ]; then keep=" -KeepSsh"; fi
+    {
+      printf '& {\n'
+      cat "$SCRIPT_DIR/proof_open_windows.ps1"
+      printf "} -BuildRunId '%s'%s -PublicKey '%s'\n" "$BUILD_RUN_ID" "$keep" "$key"
+    } >"$1"
+  fi
+}
+
+# Stop unless the open script found the copy clean.
+check_leftovers() {
+  local result
+  remote_read result ok 'sudo cat /run/image-proof/result' 'Get-Content C:\ProgramData\image-proof\result.txt' \
+    || die "cannot read what the copy of the image was found to carry"
+  case "$result" in
+    ok) ;;
+    failed$'\n'?*)
+      result="${result#*$'\n'}"
+      die "the saved image carries what it should not: ${result//$'\n'/; }" ;;
+    *) die "the copy of the image has no result to read (got '$result')" ;;
+  esac
+}
+
+# Stop if this VM presents a host key an earlier VM of this build had, then
+# remember its keys for the next one.
+check_host_keys() {
+  local host_keys line
+  read_host_keys host_keys
+  while IFS= read -r line; do
+    if grep -qxF -- "$line" <<<"$SEEN_HOST_KEYS"; then
+      die "the copy of the image has the same SSH host key as an earlier VM of this build (${line%% *}): every VM made from the image would share it"
+    fi
+  done <<<"$host_keys"
+  SEEN_HOST_KEYS+=$'\n'"$host_keys"
+}
+
+# prove_image <image_ref> <verify|boot>: start a VM from the saved image, check
+# it, and destroy it. Call it as a plain statement, like the backend functions.
+prove_image() {
+  local ref="$1" mode="$2" rc=0
+  STEP="proof of $ref: start VM"
+  new_run_id
+  new_run_key
+  write_open_script "$TMP_DIR/proof-open"
+  log "proof ($mode) of $ref: run $RUN_ID (expires $BUILD_EXPIRES_UTC UTC)"
+  BUILD_SSH_HOST=""
+  BUILD_SSH_USER=""
+  BUILD_SSH_JUMP=""
+  # From here on the exit trap has a VM to destroy again.
+  DESTROYED=0
+  backend_prove_start "$RUN_ID" "$ref" "$TMP_DIR/key.pub" "$TMP_DIR/proof-open"
+  ssh_setup
+  log "proof VM ${BUILD_VM_ID:-?} at $SSH_TARGET${BUILD_SSH_JUMP:+ via $BUILD_SSH_JUMP}"
+
+  STEP="proof of $ref: wait for SSH"
+  wait_ssh "$SSH_WAIT_SECONDS"
+  STEP="proof of $ref: leftovers"
+  check_leftovers
+  STEP="proof of $ref: host keys"
+  check_host_keys
+
+  if [ "$mode" = verify ]; then
+    STEP="proof of $ref: upload payload"
+    remote_upload "$PAYLOAD_PATH"
+    STEP="proof of $ref: $PROOF_SCRIPT"
+    log "proof script: $PROOF_SCRIPT"
+    remote_script "$PROOF_SCRIPT" || rc=$?
+    [ "$rc" -eq 0 ] || die "the proof script failed in a copy of the saved image (exit $rc)"
+  fi
+
+  STEP="proof of $ref: destroy VM"
+  destroy_vm
+  log "proof ($mode) of $ref passed"
+}
+
 # --- cleanup -----------------------------------------------------------------
 
 # A line from the cleanup. The signal that stopped the build may also have
@@ -723,17 +899,35 @@ bounded_wait() {
   fi
 }
 
-# Destroy the build VM, at the end of a build or from the exit trap: in a
-# child, for at most DESTROY_TIMEOUT_SECONDS. Leaves the outcome in BOUNDED_RC
-# and BOUNDED_TIMED_OUT, and DESTROYED=1 only if it succeeded.
-bounded_destroy() {
-  strict backend_destroy &
+# Run a backend function in a child, for at most DESTROY_TIMEOUT_SECONDS.
+# Leaves the outcome in BOUNDED_RC and BOUNDED_TIMED_OUT.
+bounded_backend() {
+  strict "$@" &
   CHILD_PID=$!
   bounded_wait "$CHILD_PID" "$DESTROY_TIMEOUT_SECONDS"
   CHILD_PID=""
+}
+
+# Destroy the build VM, at the end of a build or from the exit trap.
+# DESTROYED=1 only if it succeeded.
+bounded_destroy() {
+  bounded_backend backend_destroy
   if [ "$BOUNDED_RC" -eq 0 ]; then
     DESTROYED=1
   fi
+}
+
+# Destroy the build or proof VM as a step of the build. The trap tries a destroy
+# that failed here once more, and reports it if it fails again.
+destroy_vm() {
+  bounded_destroy
+  if [ "$BOUNDED_TIMED_OUT" = 1 ]; then
+    die "the destroy of build VM ${BUILD_VM_ID:-?} did not finish within ${DESTROY_TIMEOUT_SECONDS}s and was killed; trying once more"
+  elif [ "$DESTROYED" = 0 ]; then
+    die "the destroy of build VM ${BUILD_VM_ID:-?} failed (exit $BOUNDED_RC); trying once more"
+  fi
+  # The backend cleared it in the child only.
+  BUILD_VM_ID=""
 }
 
 # The EXIT trap, entered at most once. Further signals are ignored from here
@@ -742,7 +936,8 @@ bounded_destroy() {
 # order: the in-flight child gets TERM and, after CHILD_STOP_SECONDS, KILL;
 # the run's temporary directory (build key, payload archive) is removed,
 # whatever happened to the child (no backend_destroy needs it); the destroy
-# runs for at most DESTROY_TIMEOUT_SECONDS.
+# runs for at most DESTROY_TIMEOUT_SECONDS; an image that was being saved or
+# proven is marked as failed, within the same bound.
 cleanup() {
   local rc=$?
   trap '' INT TERM HUP PIPE
@@ -775,6 +970,13 @@ cleanup() {
     elif [ "$DESTROYED" = 0 ]; then
       cleanup_log "WARNING: could not destroy build VM ${BUILD_VM_ID:-?}; run: $PROG --reap $BACKEND"
       [ "$rc" -eq 0 ] && rc=1
+    fi
+  fi
+  if [ "$UNDECIDED" = 1 ]; then
+    cleanup_log "image $IMAGE_NAME is not accepted; marking what was saved as failed"
+    bounded_backend backend_reject "$IMAGE_NAME" "$STEP"
+    if [ "$BOUNDED_RC" -ne 0 ]; then
+      cleanup_log "WARNING: could not mark image $IMAGE_NAME as failed; do not use it, and delete it by hand"
     fi
   fi
   case "$rc" in
@@ -934,9 +1136,15 @@ KEEP_SSH="${KEEP_SSH:-no}"
 GCP_IMAGE_FAMILY="${GCP_IMAGE_FAMILY:-$IMAGE_PREFIX}"
 PAYLOAD_EXCLUDE="${PAYLOAD_EXCLUDE:-}"
 LAB_VALUES="${LAB_VALUES:-no}"
+PROOF="${PROOF:-off}"
 case "$OS_FAMILY" in linux|windows) ;; *) config_error "OS_FAMILY must be linux or windows (got '$OS_FAMILY')" ;; esac
 case "$KEEP_SSH" in yes|no) ;; *) config_error "KEEP_SSH must be yes or no (got '$KEEP_SSH')" ;; esac
 case "$LAB_VALUES" in yes|no) ;; *) config_error "LAB_VALUES must be yes or no (got '$LAB_VALUES')" ;; esac
+case "$PROOF" in verify|boot|off) ;; *) config_error "PROOF must be verify, boot or off (got '$PROOF')" ;; esac
+if [ -n "${PROOF_SCRIPT:-}" ] && [ "$PROOF" != verify ]; then
+  config_error "PROOF_SCRIPT runs only with PROOF=verify (PROOF is '$PROOF')"
+fi
+PROOF_SCRIPT="${PROOF_SCRIPT:-$VERIFY}"
 for key in SETUP_PASSES DISK_GB PVE_MEMORY_MB PVE_CORES; do
   is_posint "${!key}" || config_error "$key must be a positive integer (got '${!key}')"
 done
@@ -950,7 +1158,7 @@ case "$PAYLOAD_DIR" in
 esac
 PAYLOAD_PATH="$(cd "$RECIPE_DIR" && cd "$PAYLOAD_DIR" 2>/dev/null && pwd)" \
   || config_error "PAYLOAD_DIR $PAYLOAD_DIR does not exist next to $RECIPE_ARG"
-for key in SETUP VERIFY; do
+for key in SETUP VERIFY PROOF_SCRIPT; do
   value="${!key}"
   # Letters, digits, space and ._+-/ only: safe to quote for bash and for
   # cmd.exe/PowerShell alike. Relative, with no '..' component.
@@ -983,17 +1191,30 @@ if [ -n "$REPO_STATUS" ]; then
   fi
 fi
 
-NOW_EPOCH="$(date -u +%s)"
-STAMP="$(utc_stamp "$NOW_EPOCH")"
-BUILD_EXPIRES_UTC="$(utc_stamp $((NOW_EPOCH + TTL_MINUTES * 60)))"
-# The start of the minute BUILD_EXPIRES_UTC names, in $SECONDS: once that
-# minute is over, --reap may destroy the build VM. The upload's retries stop
-# here.
-BUILD_EXPIRY_DEADLINE=$((SECONDS + (NOW_EPOCH + TTL_MINUTES * 60) / 60 * 60 - NOW_EPOCH))
-# 64 random bits, so two builds started in the same minute do not share an ID
-# by chance (16 bits did, one time in 65536 per pair).
-RUN_ID="ib-$STAMP-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-IMAGE_NAME="$IMAGE_PREFIX-$SHA7-$STAMP"
+# Name the VM about to be started, the build VM or a proof VM: sets RUN_ID and
+# BUILD_EXPIRES_UTC, its tags, and BUILD_EXPIRY_DEADLINE.
+new_run_id() {
+  local now
+  now="$(date -u +%s)"
+  BUILD_EXPIRES_UTC="$(utc_stamp $((now + TTL_MINUTES * 60)))"
+  # The start of the minute BUILD_EXPIRES_UTC names, in $SECONDS: once that
+  # minute is over, --reap may destroy the VM. The upload's retries stop here.
+  BUILD_EXPIRY_DEADLINE=$((SECONDS + (now + TTL_MINUTES * 60) / 60 * 60 - now))
+  # 64 random bits, so two builds started in the same minute do not share an ID
+  # by chance (16 bits did, one time in 65536 per pair).
+  RUN_ID="ib-$(utc_stamp "$now")-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+}
+
+# The key pair for the VM RUN_ID names, in place of an earlier VM's.
+new_run_key() {
+  rm -f "$TMP_DIR/key" "$TMP_DIR/key.pub"
+  ssh-keygen -q -t ed25519 -N '' -C "$RUN_ID" -f "$TMP_DIR/key" </dev/null >/dev/null
+}
+
+new_run_id
+BUILD_RUN_ID="$RUN_ID"
+# The image carries the build's minute, which is in its run ID.
+IMAGE_NAME="$IMAGE_PREFIX-$SHA7-${RUN_ID:3:12}"
 if ! [[ "$IMAGE_NAME" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]] || [ "${#IMAGE_NAME}" -gt 63 ]; then
   config_error "image name $IMAGE_NAME must be [a-z0-9-], start with a letter and be at most 63 characters (IMAGE_PREFIX at most 42)"
 fi
@@ -1009,6 +1230,12 @@ fi
 # --- backend and config ------------------------------------------------------------
 
 load_backend "$BACKEND_ARG"
+if [ "$PROOF" != off ]; then
+  for key in "${PROOF_FUNCTIONS[@]}"; do
+    declare -F "$key" >/dev/null \
+      || config_error "backend '$BACKEND' cannot prove an image (it does not define $key); set PROOF=off in $RECIPE_ARG"
+  done
+fi
 load_config
 BASE_PATTERN="${!BASE_VAR:-}"
 [ -n "$BASE_PATTERN" ] || config_error "recipe $RECIPE_ARG does not set $BASE_VAR (the base for backend $BACKEND)"
@@ -1019,7 +1246,7 @@ done
 # --- build -----------------------------------------------------------------------
 
 make_tmp_dir
-ssh-keygen -q -t ed25519 -N '' -C "$RUN_ID" -f "$TMP_DIR/key" </dev/null >/dev/null
+new_run_key
 
 if [ "$DRY_RUN" = 1 ]; then
   log "DRY RUN: nothing that reaches a VM or a cloud is executed"
@@ -1086,6 +1313,13 @@ rc=0
 remote_script "$VERIFY" || rc=$?
 [ "$rc" -eq 0 ] || die "verify failed (exit $rc); the image is not saved"
 
+if [ "$PROOF" != off ]; then
+  # The seal deletes them.
+  STEP="read host keys"
+  read_host_keys SEEN_HOST_KEYS
+  CANDIDATE=1
+fi
+
 STEP="seal"
 log "seal (KEEP_SSH=$KEEP_SSH)"
 rc=0
@@ -1093,9 +1327,29 @@ remote_seal || rc=$?
 [ "$rc" -eq 0 ] || die "seal failed (exit $rc); the image is not saved"
 
 STEP="save image"
+# Before the save: one that fails or is stopped may have made the image.
+UNDECIDED="$CANDIDATE"
 backend_save "$IMAGE_NAME"
 [ -n "$IMAGE_ID" ] || die "backend_save set no IMAGE_ID"
 log "image: $IMAGE_ID"
+
+if [ "$PROOF" != off ]; then
+  STEP="destroy build VM"
+  destroy_vm
+  prove_image "$IMAGE_ID" "$PROOF"
+  if declare -F backend_replicate >/dev/null; then
+    STEP="copy image"
+    backend_replicate
+    if [ -n "$REPLICA_REF" ]; then
+      # A copy is made by a path of its own, so it has to boot as well.
+      prove_image "$REPLICA_REF" boot
+    fi
+  fi
+  STEP="accept image"
+  backend_accept "$IMAGE_NAME"
+  UNDECIDED=0
+  log "image accepted: $IMAGE_ID"
+fi
 
 # Append row $1 to the build log, after the header if the log is new. Two
 # builds of one repo can both find it missing, so everything is an append: a
@@ -1146,14 +1400,10 @@ if [ -n "$CATALOG_DIR" ]; then
   fi
 fi
 
-# The trap tries a destroy that failed here once more, and reports it if it
-# fails again.
-STEP="destroy build VM"
-bounded_destroy
-if [ "$BOUNDED_TIMED_OUT" = 1 ]; then
-  die "the destroy of build VM ${BUILD_VM_ID:-?} did not finish within ${DESTROY_TIMEOUT_SECONDS}s and was killed; trying once more"
-elif [ "$DESTROYED" = 0 ]; then
-  die "the destroy of build VM ${BUILD_VM_ID:-?} failed (exit $BOUNDED_RC); trying once more"
+# A proof has destroyed every VM by now.
+if [ "$DESTROYED" = 0 ]; then
+  STEP="destroy build VM"
+  destroy_vm
 fi
 
 STEP="templates.yaml"

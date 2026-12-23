@@ -1602,7 +1602,8 @@ def _proof_open(tmp_path: Path, leave=None, status="Stopped", start="Disabled", 
     script = tmp_path / "harness.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n" + ACL_DUMP + sshd +
-        f"& '{PROOF_OPEN}' -BuildRunId '{PROOF_BUILD_RUN}' {args} -PublicKey '{PROOF_KEY}' -Root '{root}' -AdminSid '{me}'\n"
+        # As build_image.sh wraps it: the script reaches the guest as text.
+        f"& {{\n{PROOF_OPEN.read_text()}}} -BuildRunId '{PROOF_BUILD_RUN}' {args} -PublicKey '{PROOF_KEY}' -Root '{root}' -AdminSid '{me}'\n"
         f"foreach ($p in '{keys}', '{found.parent}', '{found}') {{ \"path: $(Split-Path -Leaf $p)\"; Show-Acl $p }}\n"
         f"'result: ' + ((Get-Content -LiteralPath '{found}') -join '|')\n"
         f"'keys: ' + ((Get-Content -LiteralPath '{keys}') -join '|')\n", encoding="utf-8")

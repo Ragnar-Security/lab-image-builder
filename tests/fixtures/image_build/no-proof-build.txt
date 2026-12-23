@@ -1,0 +1,39 @@
+# commands
+git -C <tmp>/course/labs/demo rev-parse --show-toplevel
+git -C <tmp>/course/labs/demo rev-parse --show-prefix
+git -C <tmp>/course/labs/demo rev-parse HEAD
+git -C <tmp>/course status --porcelain --untracked-files=all -- :(exclude)coursework/deploy/image-build/BUILD-LOG.tsv
+backend_check_config region=test-1
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_resolve_base fake-base-*
+fake-cloud resolve fake-base-*
+backend_start <run> base-1234 <tmp>/tmp/image-build.<random>/key.pub expires=<minute>
+fake-cloud start <run> base-1234 image-build=<run> image-build-expires=<minute>
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 mkdir -p /tmp/image-build
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz builder@192.0.2.10:/tmp/image-build/payload.tgz
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 tar -xzf /tmp/image-build/payload.tgz -C /tmp/image-build
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 rm -f /tmp/image-build/payload.tgz
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 cat /proc/sys/kernel/random/boot_id
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./setup.sh'\'''
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 test -d /tmp/image-build
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./verify.sh'\'''
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/seal_linux.sh builder@192.0.2.10:/tmp/image-build/seal_linux.sh
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash /tmp/image-build/seal_linux.sh no
+backend_save example-lab-linux-abc1234-<minute>
+fake-cloud save vm-<run> example-lab-linux-abc1234-<minute>
+backend_destroy vm-<run>
+fake-cloud destroy vm-<run>
+backend_templates_yaml img-example-lab-linux-abc1234-<minute>
+
+# stdout
+fake: {image: img-example-lab-linux-abc1234-<minute>, disk_gb: 20}
+
+# build log
+date	backend	image_id	image_name	base_id	recipe	commit	verify
+<date>	fake	img-example-lab-linux-abc1234-<minute>	example-lab-linux-abc1234-<minute>	base-1234	labs/demo/recipe.env	abc1234	pass

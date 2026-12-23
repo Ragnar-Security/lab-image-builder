@@ -8,10 +8,11 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import tarfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -684,6 +685,122 @@ def test_dry_run_runs_no_mutation(tmp_path):
     assert result.stdout.rstrip("\n").splitlines()[-1].startswith("fake: {image: ")
 
 
+# --- --check --------------------------------------------------------------------
+
+def _files(root: Path) -> dict:
+    """Every file under root and what it holds."""
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("fake_check", ["ok", ""], ids=["checks", "backend-without-checks"])
+def test_check_starts_nothing(tmp_path, fake_check):
+    env, recipe = _build_env(tmp_path, PROOF="verify")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env.update(FAKE_CHECK=fake_check, IMAGE_BUILD_LOG_DIR=str(logs))
+    before = _files(tmp_path / "course")
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    calls = _calls(tmp_path)
+    # The reads ran for real; nothing else reached a cloud, and no key was made.
+    assert _remote_commands(calls, "fake-cloud") == ["fake-cloud resolve fake-base-*"] + (
+        ["fake-cloud check"] if fake_check else [])
+    assert {line.split(" ", 1)[0] for line in calls.splitlines()} <= {
+        "git", "backend_check_config", "backend_resolve_base", "backend_check_recipe", "fake-cloud"}
+    assert "DRY-RUN" not in result.stderr
+    assert "nothing was started" in result.stderr
+    # Nothing is left behind, on the build host or in the recipe's repo.
+    assert list((tmp_path / "tmp").iterdir()) == [] and list(logs.iterdir()) == []
+    assert _files(tmp_path / "course") == before
+
+
+def test_check_reports_what_the_backend_finds(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    env["FAKE_CHECK"] = "bad"
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    assert "the network is missing" in result.stderr and "the disk is too small" in result.stderr
+    assert result.stdout == ""
+    assert "backend_check_recipe base-1234\n" in _calls(tmp_path)
+    assert "backend_start" not in _calls(tmp_path) and "backend_destroy" not in _calls(tmp_path)
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def test_check_refuses_what_a_build_refuses(tmp_path):
+    # Bad input is still exit 2, and a proof the backend cannot run is bad input.
+    env, recipe = _build_env(tmp_path / "recipe", SETUP="missing.sh")
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 2 and "missing.sh does not exist" in result.stderr, result.stderr
+
+    env, recipe = _build_env(tmp_path / "proof", PROOF="boot")
+    backends = tmp_path / "backends"
+    shutil.copytree(FAKE_BACKENDS, backends)
+    _append(backends / "fake.sh", "unset -f backend_prove_start\n")
+    env["IMAGE_BUILD_BACKENDS_DIR"] = str(backends)
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 2 and "cannot prove an image" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("fault", [{"FAKE_CHECK": "bad"}, {"FAKE_CHECK": "ok", "FAKE_MIDFAIL": "backend_check_recipe"}],
+                         ids=["problems", "failure-inside-the-check"])
+def test_build_runs_the_same_checks_first(tmp_path, fault):
+    env, recipe = _build_env(tmp_path / "bad")
+    env.update(fault)
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    assert "FAILED during check recipe (exit 1); no image was recorded" in result.stderr
+    calls = _calls(tmp_path / "bad")
+    # Nothing was started, so nothing is destroyed.
+    assert "backend_start" not in calls and "backend_destroy" not in calls
+
+    env, recipe = _build_env(tmp_path / "ok")
+    env["FAKE_CHECK"] = "ok"
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    calls = _calls(tmp_path / "ok")
+    assert calls.index("backend_resolve_base") < calls.index("backend_check_recipe base-1234") \
+        < calls.index("backend_start")
+
+    # A dry run shows the reads of the check, and makes none.
+    env, recipe = _build_env(tmp_path / "dry")
+    env["FAKE_CHECK"] = "ok"
+    result = _build(env, "--dry-run", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert "DRY-RUN: fake-cloud check" in result.stderr
+    assert _remote_commands(_calls(tmp_path / "dry"), "fake-cloud") == []
+
+
+def test_check_reads_a_dirty_repo(tmp_path):
+    # Real git, to prove that not even git's own files in the repo change:
+    # `git status` rewrites the index when a file's times have changed.
+    env, recipe = _build_env(tmp_path)
+    (tmp_path / "bin" / "git").unlink()
+    repo = tmp_path / "course"
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "recipe")
+    os.utime(recipe.parent / "payload" / "verify.sh", (1, 1))
+    (recipe.parent / "payload" / "setup.sh").write_text("changed\n")
+    before = _files(repo)
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"WARNING: .*is dirty; a build refuses it", result.stderr), result.stderr
+    assert _files(repo) == before
+    # The build itself still refuses.
+    assert _build(env, recipe, "fake").returncode == 2
+
+
+def test_check_goes_with_no_other_mode(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    for args in (("--check", "--dry-run", recipe, "fake"), ("--check", "--reap", "fake"),
+                 ("--reap", "fake", "--check"), ("--check", recipe), ("--check",)):
+        result = _build(env, *args)
+        assert result.returncode == 2, (args, result.stderr)
+        assert "Usage:" in result.stderr and "unknown option" not in result.stderr, (args, result.stderr)
+        assert "backend_" not in _calls(tmp_path), args
+
+
 def test_order_of_operations(tmp_path):
     env, recipe = _build_env(tmp_path, SETUP_PASSES="2")
     result = _build(env, recipe, "fake")
@@ -1040,7 +1157,7 @@ def _wait_for(predicate, proc, what: str, timeout: float = 30) -> None:
 
 
 def _signalled_build(tmp_path: Path, sigs, *, log_reader_dead: bool, group: bool,
-                     during_destroy=(), env_extra=None, ready=None, started="setup.sh"):
+                     during_destroy=(), env_extra=None, ready=None, started="setup.sh", options=()):
     """Start a build in its own process group, as a launcher running it in the
     background would, and send `sigs` once setup is running on the build VM.
     log_reader_dead: stderr is a pipe whose only reader is gone before the
@@ -1049,6 +1166,7 @@ def _signalled_build(tmp_path: Path, sigs, *, log_reader_dead: bool, group: bool
     to the group while the trap's destroy is running. env_extra: more
     environment. ready: a file (next to CALL_LOG) to wait for as well.
     started: the remote command that must be in flight before the signal.
+    options: the builder's.
     Returns (exit code, CALL_LOG text, stderr text or None, seconds from the
     first signal to the exit)."""
     env, recipe = _build_env(tmp_path)
@@ -1060,7 +1178,7 @@ def _signalled_build(tmp_path: Path, sigs, *, log_reader_dead: bool, group: bool
     cloud.write_text(cloud.read_text() + FAKE_CLOUD_DESTROY)
     err_path = tmp_path / "stderr.txt"
     err_file = None if log_reader_dead else err_path.open("w")
-    proc = subprocess.Popen(["bash", str(BUILD), str(recipe), "fake"], env=env,
+    proc = subprocess.Popen(["bash", str(BUILD), *options, str(recipe), "fake"], env=env,
                             stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                             stderr=subprocess.PIPE if log_reader_dead else err_file,
                             start_new_session=True)
@@ -1328,6 +1446,412 @@ def test_hung_destroy_is_named_when_its_target_ends_before_the_watchdog(tmp_path
                    "BASH_ENV": str(hook)})
     assert rc == 143, stderr
     assert "ERROR: the destroy did not finish within 2s and was killed. Destroy it by hand" in stderr, stderr
+
+
+# --- timings, the saved log, --keep-on-failure -----------------------------------
+
+def _timings(stderr: str) -> list:
+    """(seconds, step) of each row of the table a build ends with."""
+    rows = re.findall(r"^\[image-build\]   (\d+):(\d\d):(\d\d)  (.+)$", stderr, re.M)
+    return [(int(h) * 3600 + int(m) * 60 + int(s), step) for h, m, s, step in rows]
+
+
+def test_timings_name_the_failed_step(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+    # Setup takes a second and a half; everything else, next to nothing.
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace(
+        "#!/bin/sh\n", '#!/bin/sh\ncase "$*" in *setup.sh*) PATH=/usr/bin:/bin sleep 1.5 ;; esac\n'))
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    timings = _timings(result.stderr)
+    assert [step for _, step in timings][:5] == [
+        "resolve base", "start build VM", "upload payload", "setup pass 1/1", "verify (failed)"], result.stderr
+    seconds = {step: s for s, step in timings}
+    assert 1 <= seconds["setup pass 1/1"] <= seconds["total"], timings
+    assert seconds["upload payload"] < 2 and seconds["verify (failed)"] < 2, timings
+    assert timings[-1][1] == "total"
+    # The error stays the last line.
+    assert result.stderr.splitlines()[-1] == "[image-build] FAILED during verify (exit 1); no image was recorded"
+
+
+def test_timings_of_a_build_that_passes(tmp_path):
+    env, recipe = _build_env(tmp_path, PROOF="boot")
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    steps = [step for _, step in _timings(result.stderr)]
+    for step in ("seal", "save image", "accept image", "write build log", "templates.yaml", "total"):
+        assert step in steps, steps
+    assert any(re.fullmatch(r"proof of img-\S+: wait for SSH", step) for step in steps), steps
+    assert "(failed)" not in result.stderr
+    # Input that is refused was never a step.
+    assert _timings(_build(env, "--dry-run", tmp_path / "none.env", "fake").stderr) == []
+
+
+def _log_dir(tmp_path: Path, env: dict) -> Path:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env["IMAGE_BUILD_LOG_DIR"] = str(logs)
+    return logs
+
+
+@pytest.mark.parametrize("fail_on", ["", "verify.sh"], ids=["pass", "fail"])
+def test_log_file_holds_stderr_and_is_private(tmp_path, fail_on):
+    env, recipe = _build_env(tmp_path, PROOF="boot")
+    if fail_on:
+        env["FAKE_SSH_FAIL_ON"] = fail_on
+    # What the remote commands print is in it too.
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace(
+        "#!/bin/sh\n", '#!/bin/sh\ncase "$*" in *setup.sh*) echo "from the setup"; echo "its error" >&2 ;; esac\n'))
+    logs = _log_dir(tmp_path, env)
+    result = _build(env, recipe, "fake")
+    assert result.returncode == (1 if fail_on else 0), result.stderr
+    (log,) = logs.iterdir()
+    # Named after the build's run, not a proof's.
+    assert log.name == re.search(r"\] run (ib-\S+):", result.stderr).group(1) + ".log"
+    assert log.stat().st_mode & 0o777 == 0o600
+    # Whole by the time the build has ended, and nothing goes missing from
+    # stderr, where the cleanup does not wait for what the build wrote before.
+    assert sorted(log.read_text().splitlines()) == sorted(result.stderr.splitlines())
+    assert log.read_text().splitlines()[-1] == result.stderr.splitlines()[-1]
+    assert "from the setup\n" in result.stderr and "its error\n" in result.stderr
+    assert "] time per step" in result.stderr
+    assert KEY_MATERIAL not in result.stderr
+    # Stdout is what it is without a log, and is not in it.
+    assert result.stdout.startswith("fake: {image: ") != bool(fail_on)
+    assert "fake: {image: " not in log.read_text()
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def test_log_is_whole_when_the_build_ends(tmp_path):
+    # The log's writer is slow. Stderr goes to a file: waiting for the end of a
+    # pipe would be waiting for that writer, which the build has to do itself.
+    env, recipe = _build_env(tmp_path)
+    logs = _log_dir(tmp_path, env)
+    _tool(tmp_path / "bin", "tee", 'PATH=/usr/bin:/bin; sleep 1.5; exec tee "$@"\n')
+    with (tmp_path / "stderr.txt").open("w") as err:
+        rc = subprocess.run(["bash", str(BUILD), str(recipe), "fake"], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=err, timeout=60).returncode
+    (log,) = logs.iterdir()
+    assert rc == 0 and re.search(r"  total\n\Z", log.read_text()), log.read_text()
+
+
+def _fixed_run_ids(tmp_path: Path) -> list:
+    """Give every run the same random digits. Returns the IDs that a build
+    started now can have."""
+    _tool(tmp_path / "bin", "od", 'echo " 00 11 22 33 44 55 66 77"\n')
+    now = datetime.now(timezone.utc)
+    return [f"ib-{now + timedelta(minutes=m):%Y%m%d%H%M}-0011223344556677" for m in range(3)]
+
+
+def test_existing_log_is_not_written_to(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    logs = _log_dir(tmp_path, env)
+    for run in _fixed_run_ids(tmp_path):
+        (logs / f"{run}.log").write_text("another build's\n")
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 2 and "IMAGE_BUILD_LOG_DIR" in result.stderr, result.stderr
+    assert {log.read_text() for log in logs.iterdir()} == {"another build's\n"}
+    assert "backend_start" not in _calls(tmp_path)
+
+
+def test_log_is_private_in_a_directory_that_shares_its_files(tmp_path):
+    # With a default ACL on the directory, a new file's mode ignores the umask.
+    env, recipe = _build_env(tmp_path)
+    logs = _log_dir(tmp_path, env)
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, 7, 0xffffffff) for tag in (0x01, 0x04, 0x20))
+    try:
+        os.setxattr(logs, "system.posix_acl_default", acl)
+    except OSError:
+        pytest.skip("no ACLs here")
+    assert _build(env, recipe, "fake").returncode == 0
+    (log,) = logs.iterdir()
+    assert log.stat().st_mode & 0o777 == 0o600
+
+
+def test_no_log_without_a_build(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    logs = _log_dir(tmp_path, env)
+    assert _build(env, "--dry-run", recipe, "fake").returncode == 0
+    assert _build(env, "--reap", "fake").returncode == 0
+    assert list(logs.iterdir()) == []
+
+
+@pytest.mark.parametrize("bad", ["missing", "file", "read-only"])
+def test_unusable_log_dir_refused(tmp_path, bad):
+    env, recipe = _build_env(tmp_path)
+    logs = _log_dir(tmp_path, env)
+    if bad == "read-only":
+        logs.chmod(0o500)
+        if os.access(logs, os.W_OK):
+            pytest.skip("root writes anywhere")
+    else:
+        logs.rmdir()
+        if bad == "file":
+            logs.touch()
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 2, result.stderr
+    assert "IMAGE_BUILD_LOG_DIR" in result.stderr
+    assert "backend_" not in _calls(tmp_path)
+
+
+@pytest.mark.parametrize("log_reader_dead, group", [(False, False), (True, True)], ids=["builder", "group-and-reader"])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=["TERM", "INT", "HUP"])
+def test_log_survives_term(tmp_path, sig, log_reader_dead, group):
+    # The log's writer is in the builder's process group. It must outlive the
+    # signal, and the reader of stderr, or the end of the build is lost.
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    rc, calls, stderr, elapsed = _signalled_build(tmp_path, [sig], log_reader_dead=log_reader_dead, group=group,
+                                                  env_extra={"IMAGE_BUILD_LOG_DIR": str(logs)})
+    assert rc == SIGNAL_RC[sig], stderr
+    assert elapsed < 10, elapsed
+    _assert_destroyed_once(tmp_path, calls)
+    (log,) = logs.iterdir()
+    lines = log.read_text().splitlines()
+    assert lines[-1] == f"[image-build] FAILED during setup pass 1/1 (exit {rc}); no image was recorded", lines
+    assert any("destroying build VM vm-ib-" in line for line in lines), lines
+    assert _still_running(tmp_path) == ""
+
+
+def _keep_env(tmp_path: Path, **recipe):
+    """A build environment with a home directory of its own, and the directory
+    in it where the keys of kept VMs go."""
+    env, recipe_path = _build_env(tmp_path, **recipe)
+    home = tmp_path / "home"
+    home.mkdir()
+    env["HOME"] = str(home)
+    return env, recipe_path, home / ".image-build" / "kept"
+
+
+def _printed_command(stderr: str, start: str) -> str:
+    """The one command printed on a line of its own that has `start` in it."""
+    (command,) = [line[len("[image-build]   "):] for line in stderr.splitlines()
+                  if line.startswith("[image-build]   ") and start in line and not _timings(line)]
+    return command
+
+
+@pytest.mark.parametrize("fails_in", ["setup", "proof"])
+def test_keep_on_failure_keeps_vm_and_key(tmp_path, fails_in):
+    env, recipe, kept = _keep_env(tmp_path, PROOF="verify", PROOF_SCRIPT="setup.sh")
+    env.update(FAKE_JUMP="root@203.0.113.5", FAKE_SSH_FAIL_ON="setup.sh",
+               IMAGE_BUILD_CONFIG=os.path.relpath(env["IMAGE_BUILD_CONFIG"]))
+    if fails_in == "proof":
+        # Setup passes in the build VM, and fails as the proof's script.
+        ssh = tmp_path / "bin" / "ssh"
+        ssh.write_text(ssh.read_text().replace(
+            "#!/bin/sh\n", '#!/bin/sh\ngrep -q "^backend_prove_start" "$CALL_LOG" || unset FAKE_SSH_FAIL_ON\n'))
+    result = _build(env, "--keep-on-failure", recipe, "fake")
+    assert result.returncode == 1 and result.stdout == "", result.stderr
+    calls = _calls(tmp_path)
+    started = re.findall(r"^fake-cloud (?:start|prove) (\S+) \S+ image-build=\1 image-build-expires=(\d{12})$", calls, re.M)
+    run, expires = started[-1]
+    # Of all VMs, the last one is left.
+    assert re.findall(r"^fake-cloud destroy vm-(\S+)$", calls, re.M) == [r for r, _ in started[:-1]]
+    assert len(started) == (1 if fails_in == "setup" else 2)
+
+    # Its key, and nothing else of the run.
+    assert [p.name for p in kept.iterdir()] == [run]
+    assert [p.name for p in (kept / run).iterdir()] == ["key"]
+    assert (kept / run / "key").read_text() == KEY_MATERIAL + "\n"
+    assert (kept / run).stat().st_mode & 0o777 == 0o700
+    assert (kept / run / "key").stat().st_mode & 0o777 == 0o600
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+    # The commands work as printed. SSH goes the way the build's went.
+    used = [c for c in _remote_commands(calls) if "exit 0" in c][-1]
+    subprocess.run(["bash", "-c", _printed_command(result.stderr, "ssh -i")], env=env, check=True, timeout=30,
+                   stdin=subprocess.DEVNULL)
+    login = _calls(tmp_path).splitlines()[-1]
+    assert f"-i {kept}/{run}/key " in login and login.endswith(" -J root@203.0.113.5 builder@192.0.2.10"), login
+    assert re.sub(r"-i \S+", "", login) == re.sub(r"-n |-i \S+| -o ConnectTimeout=10| exit 0", "", used)
+    bare = {k: v for k, v in env.items() if not k.startswith("IMAGE_BUILD_")}
+    command = _printed_command(result.stderr, "--reap")
+    assert command.startswith(f"IMAGE_BUILD_CONFIG={os.getcwd()}/"), command  # Given as a relative path.
+    reap = subprocess.run(["bash", "-c", command], env=bare, capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL, cwd="/")
+    assert reap.returncode == 0 and "nothing to reap on fake" in reap.stderr, reap.stderr
+    when = datetime.strptime(expires, "%Y%m%d%H%M").strftime("%Y-%m-%d %H:%M UTC")
+    assert f"expires at {when}" in result.stderr, result.stderr
+    assert f"VM vm-{run} " in result.stderr
+    assert re.search(r"^\[image-build\] FAILED during .* \(exit 1\); no image was recorded$",
+                     result.stderr.splitlines()[-1]), result.stderr
+    assert "does not answer" not in result.stderr
+
+    rejects = re.findall(r"^backend_reject (\S+) ", calls, re.M)
+    if fails_in == "setup":
+        assert rejects == []
+    else:
+        # The image is rejected as ever, and named with the VM.
+        (image,) = rejects
+        assert re.search(rf"copy of image {image}, which is kept too", result.stderr), result.stderr
+    assert not _build_log(tmp_path).exists()
+
+
+KEEP_NOTHING = {
+    "seal": ({}, {"FAKE_SSH_FAIL_ON": "seal_linux.sh"}, 1),
+    "save": ({}, {"FAKE_FAIL": "backend_save"}, 1),
+    "start": ({}, {"FAKE_MIDFAIL": "backend_start"}, 1),
+    "no-ssh": ({}, {"FAKE_SSH_PROBES": "255", "IMAGE_BUILD_SSH_WAIT_SECONDS": "1"}, 1),
+    "proof-start": ({"PROOF": "boot"}, {"FAKE_MIDFAIL": "backend_prove_start"}, 1),
+    "proof-no-ssh": ({"PROOF": "boot"}, {"FAKE_SSH_PROBES": "0 0 0 0 0 0 255", "IMAGE_BUILD_SSH_WAIT_SECONDS": "4"}, 1),
+    "after-the-proof": ({"PROOF": "boot"}, {"FAKE_FAIL": "backend_accept"}, 1),
+    "pass": ({"PROOF": "verify"}, {}, 0),
+}
+
+
+@pytest.mark.parametrize("name", KEEP_NOTHING)
+def test_keep_on_failure_still_destroys(tmp_path, name):
+    # Only a VM that answered over SSH and was not being sealed is worth keeping.
+    keys, extra, rc = KEEP_NOTHING[name]
+    env, recipe, kept = _keep_env(tmp_path, **keys)
+    env.update(extra)
+    result = _build(env, "--keep-on-failure", recipe, "fake")
+    assert result.returncode == rc, result.stderr
+    calls = _calls(tmp_path)
+    started = re.findall(r"^fake-cloud (?:start|prove) (\S+) ", calls, re.M)
+    assert started and re.findall(r"^fake-cloud destroy vm-(\S+)$", calls, re.M) == started, calls
+    assert not kept.exists()
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+@pytest.mark.parametrize("probe", ["fails", "hangs"])
+def test_kept_vm_that_does_not_answer(tmp_path, probe):
+    # It answered once, so there is something to look at, but not over SSH.
+    env, recipe, kept = _keep_env(tmp_path)
+    if probe == "fails":
+        env.update(FAKE_SSH_PROBES="0 0 0 255", IMAGE_BUILD_SSH_WAIT_SECONDS="1")
+    else:
+        env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+        ssh = tmp_path / "bin" / "ssh"
+        ssh.write_text(ssh.read_text().replace("#!/bin/sh\n", (
+            '#!/bin/sh\ncase "$*" in *"exit 0") ! grep -q "ssh .*verify.sh" "$CALL_LOG" || '
+            'PATH=/usr/bin:/bin exec sleep 60 ;; esac\n')))
+    started = time.time()
+    result = _build(env, "--keep-on-failure", recipe, "fake")
+    assert time.time() - started < 40
+    assert result.returncode == 1, result.stderr
+    assert "fake-cloud destroy" not in _calls(tmp_path)
+    assert len(list(kept.glob("ib-*/key"))) == 1
+    assert "SSH to it does not answer" in result.stderr and "console" in result.stderr, result.stderr
+    assert "To log in:" not in result.stderr
+    assert "expires at" in result.stderr and _printed_command(result.stderr, "--reap")
+
+
+def test_run_directory_that_exists_is_left_alone(tmp_path):
+    env, recipe, kept = _keep_env(tmp_path)
+    env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+    for run in _fixed_run_ids(tmp_path):
+        (kept / run / "key").mkdir(parents=True)
+    before = sorted(kept.rglob("*"))
+    result = _build(env, "--keep-on-failure", recipe, "fake")
+    assert result.returncode == 1 and "WARNING: could not keep" in result.stderr, result.stderr
+    assert sorted(kept.rglob("*")) == before
+    assert "fake-cloud destroy vm-" in _calls(tmp_path)
+
+
+def test_keep_without_a_home_destroys(tmp_path):
+    env, recipe, _ = _keep_env(tmp_path)
+    env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+    del env["HOME"]
+    result = _build(env, "--keep-on-failure", recipe, "fake")
+    assert result.returncode == 1 and "WARNING: could not keep" in result.stderr, result.stderr
+    assert "fake-cloud destroy vm-" in _calls(tmp_path)
+
+
+@pytest.mark.parametrize("log", [False, True], ids=["no-log", "log"])
+def test_vm_whose_notice_nobody_read_is_destroyed(tmp_path, log):
+    # The reader of stderr goes away between the first line of the cleanup and
+    # the one that says how to log in: during the probe.
+    env, recipe, kept = _keep_env(tmp_path)
+    logs = _log_dir(tmp_path, env) if log else None
+    env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+    paused, go = tmp_path / "paused", tmp_path / "go"
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace("#!/bin/sh\n", f'''#!/bin/sh
+case "$*" in *"exit 0")
+  if grep -q "ssh .*verify.sh" "$CALL_LOG"; then
+    : > "{paused}"
+    until [ -e "{go}" ]; do PATH=/usr/bin:/bin sleep 0.05; done
+  fi ;;
+esac
+'''))
+    proc = subprocess.Popen(["bash", str(BUILD), "--keep-on-failure", str(recipe), "fake"], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        _wait_for(paused.exists, proc, "the probe")
+        proc.stderr.close()
+        go.touch()
+        assert proc.wait(timeout=30) == 1
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    assert "fake-cloud destroy vm-" in _calls(tmp_path)
+    assert list(kept.iterdir()) == [] and list((tmp_path / "tmp").iterdir()) == []
+    if log:
+        (text,) = [p.read_text() for p in logs.iterdir()]
+        assert "is not kept" in text and "To log in" not in text, text
+        assert text.splitlines()[-1].startswith("[image-build] FAILED during verify"), text
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=["TERM", "INT", "HUP"])
+def test_keep_on_failure_still_destroys_on_ctrl_c(tmp_path, sig):
+    # The signal also ends the command in flight, which alone would be a failure.
+    rc, calls, stderr, _ = _signalled_build(tmp_path, [sig], log_reader_dead=False, group=True,
+                                            env_extra={"HOME": str(tmp_path)}, options=["--keep-on-failure"])
+    assert rc == SIGNAL_RC[sig], stderr
+    _assert_destroyed_once(tmp_path, calls)
+    assert not (tmp_path / ".image-build").exists()
+
+
+def test_vm_whose_key_cannot_be_kept_is_destroyed(tmp_path):
+    # Nobody could log in to it.
+    env, recipe, kept = _keep_env(tmp_path)
+    env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+    (tmp_path / "home" / ".image-build").write_text("in the way")
+    result = _build(env, "--keep-on-failure", recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    assert "WARNING: could not keep" in result.stderr, result.stderr
+    assert "fake-cloud destroy vm-" in _calls(tmp_path)
+    assert "To log in" not in result.stderr
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def test_vm_nobody_would_hear_of_is_not_kept(tmp_path):
+    # The reader of stderr is gone, so the way in cannot be printed. A failing
+    # tar says nothing itself, and is the first to write to the dead pipe.
+    env, recipe, kept = _keep_env(tmp_path)
+    paused, go = tmp_path / "paused", tmp_path / "go"
+    _tool(tmp_path / "bin", "tar", f': > "{paused}"\nuntil [ -e "{go}" ]; do PATH=/usr/bin:/bin sleep 0.05; done\nexit 1\n')
+    proc = subprocess.Popen(["bash", str(BUILD), "--keep-on-failure", str(recipe), "fake"], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        _wait_for(paused.exists, proc, "the upload")
+        proc.stderr.close()
+        go.touch()
+        assert proc.wait(timeout=30) == 1
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    assert "fake-cloud destroy vm-" in _calls(tmp_path)
+    assert not list(kept.glob("*"))
+
+
+def test_keep_on_failure_goes_only_with_a_build(tmp_path):
+    env, recipe, kept = _keep_env(tmp_path)
+    for args in (("--check", "--keep-on-failure", recipe, "fake"), ("--reap", "fake", "--keep-on-failure")):
+        result = _build(env, *args)
+        assert result.returncode == 2, (args, result.stderr)
+        assert "Usage:" in result.stderr and "unknown option" not in result.stderr, (args, result.stderr)
+    assert "backend_" not in _calls(tmp_path)
+    # Added to the command of a build, --dry-run still shows what it would run.
+    result = _build(env, "--dry-run", "--keep-on-failure", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert not kept.exists()
 
 
 def test_pgrep_required_before_anything_starts(tmp_path):

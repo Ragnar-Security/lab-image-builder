@@ -14,6 +14,8 @@
 # The proof functions keep what the core handed them next to $CALL_LOG:
 # .open.<run_id> (the open script) and .pub.<run_id> (the public key).
 #   FAKE_REPLICA=1           backend_replicate makes a second copy.
+#   FAKE_CHECK=ok|bad        the backend has a backend_check_recipe, which finds
+#                            nothing, or two problems.
 #
 # Config: FAKE_REGION (logged by backend_check_config as region=<value>).
 BACKEND_CONFIG_PREFIX=FAKE_
@@ -50,6 +52,19 @@ backend_resolve_base() {
   _midfail backend_resolve_base
   query fake-base-id fake-cloud resolve "$1"
 }
+
+if [ -n "${FAKE_CHECK:-}" ]; then
+  backend_check_recipe() {
+    _fake backend_check_recipe "$@" || return
+    _midfail backend_check_recipe
+    query "" fake-cloud check
+    if [ "$FAKE_CHECK" = bad ]; then
+      echo "fake: the network is missing" >&2
+      echo "fake: the disk is too small" >&2
+      return 1
+    fi
+  }
+fi
 
 backend_start() {
   _fake backend_start "$@" "expires=$BUILD_EXPIRES_UTC" || return

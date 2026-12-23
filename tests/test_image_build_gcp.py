@@ -11,6 +11,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tests.test_image_build import IMAGE_BUILD, KEY_MATERIAL, _build, _build_env, _build_log, _calls
 
 GCP_BACKEND = IMAGE_BUILD / "backends" / "gcp.sh"
@@ -75,6 +77,19 @@ name = args[3] if len(args) > 3 and not args[3].startswith("--") else None
 fmt = opt("--format")
 insts = state["instances"]
 fail_on = os.environ.get("FAKE_GCP_FAIL", "")
+# FAKE_GCP_MISSING: what the project does not have (subnet, type).
+# FAKE_GCP_DENY: what the caller may not read (subnet, type, image).
+missing = os.environ.get("FAKE_GCP_MISSING", "").split()
+denied = os.environ.get("FAKE_GCP_DENY", "").split()
+
+
+def look_up(what, path):
+    if what in denied:
+        fail("ERROR: (gcloud.compute) Could not fetch resource:\n"
+             " - Required permission for 'projects/%s/%s'" % (project, path))
+    if what in missing:
+        fail("ERROR: (gcloud.compute) Could not fetch resource:\n"
+             " - The resource 'projects/%s/%s' was not found" % (project, path))
 
 if cmd == ("compute", "images", "describe-from-family"):
     if fmt != "value(selfLink)":
@@ -83,6 +98,28 @@ if cmd == ("compute", "images", "describe-from-family"):
         fail("ERROR: (gcloud.compute.images.describeFromFamily) Could not fetch resource:\n"
              " - The resource 'projects/%s/global/images/family/%s' was not found" % (project, name))
     print("https://www.googleapis.com/compute/v1/projects/%s/global/images/%s-v20260101" % (project, name))
+elif cmd == ("compute", "networks", "subnets") and name == "describe":
+    if fmt != "value(name)" or opt("--region") != "us-east1":
+        fail("fake gcloud: unexpected subnet read", 2)
+    # A path names its project and region itself. FAKE_GCP_SUBNET is the one
+    # subnet there is.
+    path = args[4] if "/" in args[4] else "projects/%s/regions/%s/subnetworks/%s" % (project, opt("--region"), args[4])
+    if "subnet" in denied:
+        look_up("subnet", path)
+    if "subnet" in missing or path != os.environ.get("FAKE_GCP_SUBNET", "projects/%s/regions/us-east1/subnetworks/%s" % (project, "build-subnet-fake")):
+        fail("ERROR: (gcloud.compute.networks.subnets.describe) Could not fetch resource:\n"
+             " - The resource '%s' was not found" % path)
+    print(path.rsplit("/", 1)[-1])
+elif cmd == ("compute", "machine-types", "describe"):
+    if fmt != "value(name)":
+        fail("fake gcloud: unexpected format " + str(fmt), 2)
+    look_up("type", "zones/%s/machineTypes/%s" % (opt("--zone"), name))
+    print(name)
+elif cmd == ("compute", "images", "describe"):
+    if fmt != "value(diskSizeGb)" or "/projects/%s/global/images/" % project not in name:
+        fail("fake gcloud: unexpected image read", 2)
+    look_up("image", "global/images/" + name.rsplit("/", 1)[-1])
+    print(os.environ.get("FAKE_GCP_IMAGE_GB", "10"))
 elif cmd == ("compute", "instances", "create"):
     if "--quiet" not in args or not opt("--zone"):
         fail("fake gcloud: create needs --zone and --quiet", 2)
@@ -210,16 +247,18 @@ def test_gcp_create_labels_and_subnet(tmp_path):
     assert re.search(r" --metadata-from-file ssh-keys=\S+", create), create
     assert f"--- ssh-keys\nbuilder:{PUBKEY}\n" in _metadata(tmp_path)
     assert "windows-startup-script" not in create
-    # The base resolves in the base's project; every other gcloud call is
-    # scoped to the configured build project. Reads name a format; writes --quiet.
+    # The base is read in its own project; every other gcloud call is scoped
+    # to the configured build project. Reads name a format; writes --quiet.
     resolve = [l for l in _gcloud(calls) if " describe-from-family " in l]
     assert resolve == ["gcloud compute images describe-from-family ubuntu-2404-lts-amd64 "
                        "--project ubuntu-os-cloud --format value(selfLink)"]
     for line in _gcloud(calls):
         verb = line.split()[3]
-        if verb != "describe-from-family":
+        if "/projects/ubuntu-os-cloud/" in line and verb == "describe":
+            assert " --project ubuntu-os-cloud" in line, line
+        elif verb != "describe-from-family":
             assert f" --project {PROJECT}" in line, line
-        if verb in ("describe", "describe-from-family", "list"):
+        if verb in ("describe", "describe-from-family", "list", "subnets"):
             assert " --format " in line, line
         else:
             assert " --quiet" in line, line
@@ -237,6 +276,64 @@ def test_gcp_create_labels_and_subnet(tmp_path):
     assert list(state["images"]) == [image_name]
     for text in (result.stdout, result.stderr, calls, _metadata(tmp_path)):
         assert KEY_MATERIAL not in text
+
+
+def test_check_starts_nothing(tmp_path):
+    env, recipe = _gcp_env(tmp_path)
+    result = _build(env, "--check", recipe, "gcp")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    assert [line.split(" --")[0] for line in _gcloud(_calls(tmp_path))] == [
+        "gcloud compute images describe-from-family ubuntu-2404-lts-amd64",
+        f"gcloud compute networks subnets describe {SUBNET}",
+        "gcloud compute machine-types describe e2-small",
+        "gcloud compute images describe https://www.googleapis.com/compute/v1/projects/ubuntu-os-cloud/"
+        "global/images/ubuntu-2404-lts-amd64-v20260101"]
+    assert not Path(env["GCP_STATE"]).exists()
+
+
+@pytest.mark.parametrize("keys, extra, problems", [
+    ({}, {"FAKE_GCP_MISSING": "subnet type"},
+     (f"subnet {SUBNET} in us-east1 does not exist", f"machine type e2-small in {ZONE} does not exist")),
+    ({"GCP_DISK_GB": "40"}, {"FAKE_GCP_MISSING": "subnet", "FAKE_GCP_IMAGE_GB": "50"},
+     (f"subnet {SUBNET} in us-east1 does not exist", "at least 50 GB, and the recipe asks for 40")),
+], ids=["network-and-type", "disk"])
+def test_check_lists_every_problem(tmp_path, keys, extra, problems):
+    env, recipe = _gcp_env(tmp_path, **keys)
+    env.update(extra)
+    for args in (("--check",), ()):
+        result = _build(env, *args, recipe, "gcp")
+        assert result.returncode == 1, (args, result.stderr)
+        for problem in problems:
+            assert problem in result.stderr, (args, result.stderr)
+        assert " create " not in _calls(tmp_path), args
+
+
+@pytest.mark.parametrize("keys, extra", [
+    ({}, {"FAKE_GCP_DENY": "subnet type image"}),
+    # A custom type is made on request: not being listed says nothing.
+    ({"GCP_MACHINE_TYPE": "e2-custom-2-4096"}, {"FAKE_GCP_MISSING": "type"}),
+], ids=["denied", "custom-type"])
+def test_check_without_an_answer_does_not_refuse(tmp_path, keys, extra):
+    env, recipe = _gcp_env(tmp_path, **keys)
+    env.update(extra)
+    result = _build(env, recipe, "gcp")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: could not check" in result.stderr, result.stderr
+
+
+def test_subnet_given_as_a_path_is_checked(tmp_path):
+    path = "projects/network-project/regions/us-east1/subnetworks/shared"
+    env, recipe = _gcp_env(tmp_path, config={"GCP_BUILD_SUBNET": path})
+    env["FAKE_GCP_SUBNET"] = path
+    result = _build(env, "--check", recipe, "gcp")
+    assert result.returncode == 0 and "WARNING" not in result.stderr, result.stderr
+    # In the network's project, not the build's: the path goes in whole.
+    assert (f"gcloud compute networks subnets describe {path} --project {PROJECT} --region us-east1 "
+            "--format value(name)") in _gcloud(_calls(tmp_path))
+    env["FAKE_GCP_MISSING"] = "subnet"
+    result = _build(env, "--check", recipe, "gcp")
+    assert result.returncode == 1 and f"subnet {path} in us-east1 does not exist" in result.stderr, result.stderr
 
 
 def test_gcp_windows_startup_script_installs_openssh(tmp_path):

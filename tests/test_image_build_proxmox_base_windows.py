@@ -1,12 +1,14 @@
-"""proxmox_base_windows.sh, which builds the Proxmox Windows base template. The
-dry run reaches the node through the fake `ssh` of test_image_build_proxmox_base
+"""proxmox_base_windows.sh, which builds the Proxmox Windows base template. A
+run reaches the node through the fake `ssh` of test_image_build_proxmox_base
 (a real `sh` with fake node tools on PATH), so every check the script makes
-before it changes anything runs as it would on the node.
+before it changes anything runs as it would on the node; with --apply, the
+same fake answers as a Windows guest whose installation goes well.
 
 What these tests hold the script to: `--os` selects the installation image,
 the virtio-win driver directory and the template name; `--os ws2022` (and no
-`--os`) prints exactly what the script printed before `--os` existed; an
-unknown `--os` is a usage error. The guest-side PowerShell is tested in
+`--os`) prints what the recorded copy holds; an unknown `--os` is a usage
+error; a run removes its own answer ISO and no other run's; and a final config
+read that fails makes no template. The guest-side PowerShell is tested in
 test_image_build_powershell."""
 
 import json
@@ -18,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_image_build import IMAGE_BUILD, ROOT
-from tests.test_image_build_proxmox_base import FAKE_PVE, HOSTS, NODE_TOOLS, PVE_CONFIG
+from tests.test_image_build_proxmox_base import FAKE_PVE, HOSTS, NODE_TOOLS, PVE_CONFIG, _state, race_two_runs
 
 SCRIPT = IMAGE_BUILD / "proxmox_base_windows.sh"
 DATE = "20261113"
@@ -35,9 +37,11 @@ def _env(tmp_path: Path) -> dict:
     fake = bin_dir / "ssh"
     fake.write_text(FAKE_PVE)
     fake.chmod(0o755)
-    # genisoimage is only looked up (`command -v`) in a dry run.
     for tool in NODE_TOOLS + ("genisoimage",):
         (node_bin / tool).symlink_to(fake)
+    # The script's own polls of the guest.
+    (bin_dir / "sleep").write_text("#!/bin/sh\nPATH=/usr/bin:/bin exec sleep 0.01\n")
+    (bin_dir / "sleep").chmod(0o755)
     isos = tmp_path / "isos"
     isos.mkdir()
     for name in ISOS:
@@ -54,6 +58,7 @@ def _env(tmp_path: Path) -> dict:
         FAKE_PVE_NODEBIN=str(node_bin),
         # pvesm path <store>:iso/<file> resolves to isos/<file>.
         FAKE_SNIPPET_DIR=str(isos),
+        FAKE_READY=str(tmp_path / "ready"),
         IMAGE_BUILD_CONFIG=str(tmp_path / "config.env"),
     )
     return env
@@ -64,14 +69,23 @@ def _dry_run(tmp_path: Path, *extra):
                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
 
 
+def _apply_args() -> list:
+    return ["bash", str(SCRIPT), "--date", DATE, "--apply", "--skip-updates"]
+
+
+def _answer_isos(tmp_path: Path) -> list:
+    """Every answer ISO on the node now, whichever run wrote it."""
+    return sorted(f.name for f in (tmp_path / "isos").iterdir() if f.name not in ISOS)
+
+
 def _normalized(tmp_path: Path, stderr: str) -> str:
     """The dry run's output without what differs between runs: the temp
-    directory, the run's marker (time and random), the staging PID and
-    today's date in the template description."""
+    directory, the run's ID (time and random, in its marker and its file
+    names) and today's date in the template description."""
     out = stderr.replace(str(tmp_path), "<TMP>")
-    out = re.sub(r"proxmox-base-build=[0-9]{14}-[0-9a-f]{8}", "proxmox-base-build=<MARKER>", out)
-    out = re.sub(r" built [0-9]{4}-[0-9]{2}-[0-9]{2} by ", " built <TODAY> by ", out)
-    return re.sub(r"(-answer)\.[0-9]+\b", r"\1.<PID>", out)
+    [run_id] = set(re.findall(r"proxmox-base-build=([0-9]{14}-[0-9a-f]{8})", out))
+    out = out.replace(run_id, "<RUN>")
+    return re.sub(r" built [0-9]{4}-[0-9]{2}-[0-9]{2} by ", " built <TODAY> by ", out)
 
 
 def _changes(tmp_path: Path) -> list:
@@ -112,7 +126,7 @@ def test_older_server_dry_run(tmp_path, os_id, year, drivers, ostype):
     assert {p[2] for p in paths} == {drivers}, paths
     assert "2k22" not in out, out
     assert f"Windows Server {year} Standard Evaluation (Desktop Experience)" in out, out
-    assert "would run: rm -f " in out and f"{name}-answer.iso" in out, out
+    assert re.search(rf"would run: rm -f \S+/{name}-\S+-answer\.iso\n", out), out
     assert _changes(tmp_path) == []
 
 
@@ -124,6 +138,27 @@ def test_ws2016_ships_the_pinned_openssh_installer(tmp_path):
     for os_id in ("ws2019", "ws2022"):
         out = _dry_run(tmp_path / os_id, "--os", os_id).stderr
         assert "install-openssh.ps1" not in out, out
+
+
+# --- --apply ----------------------------------------------------------------------
+
+
+def test_apply_builds_a_template_and_removes_its_answer_iso(tmp_path):
+    result = subprocess.run(_apply_args(), env=_env(tmp_path), capture_output=True, text=True, timeout=120,
+                            stdin=subprocess.DEVNULL)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "8000\n"
+    g = _state(tmp_path)["8000"]
+    assert g["template"] == 1 and not {"ide0", "ide2", "ide3"} & set(g["config"]), g
+    assert _answer_isos(tmp_path) == []
+
+
+def test_two_runs_of_one_base_keep_their_own_answer_isos(tmp_path):
+    second, left = race_two_runs(tmp_path, _apply_args(), _env(tmp_path), "mkdir -m 700 ", tmp_path / "isos")
+    assert second.returncode != 0 and "already exists" in second.stderr, second.stderr
+    # The first run's VM still installs from its ISO.
+    assert len(set(left) - set(ISOS)) == 1, (left, second.stderr)
+    assert _answer_isos(tmp_path) == [] and _state(tmp_path) == {}
 
 
 @pytest.mark.parametrize("bad", ["ws2003", "WS2016", "2016", "ws2016 ", ""])

@@ -5,8 +5,8 @@
 # and proxmox_base_windows.sh. Sourced, never run, before the caller parses
 # its options and with SCRIPT_DIR set. Sourcing sets defaults and defines
 # functions; it reads nothing and reaches no node. The caller sets NAME (the
-# template name) before check_cluster, and defines remove_run_file before
-# arm_cleanup.
+# template name) before name_run and check_cluster, and defines
+# remove_run_file before arm_cleanup.
 
 CONFIG="${IMAGE_BUILD_CONFIG:-$SCRIPT_DIR/config.env}"
 APPLY=0
@@ -72,6 +72,18 @@ check_common_options() {
     [ -z "$VMID" ] || vmid_in_block "$VMID" \
         || die "--vmid must be in $BLOCK_MIN-$BLOCK_MAX (got '$VMID'); never 9000 or above"
     command -v python3 >/dev/null || die "python3 is required"
+}
+
+# Choose this run's identity: RUN_TAG, the construction marker qm create puts
+# in the VM's description, and RUN_NAME, the start of the name of every file
+# the run writes on the node. Two runs for one base and date share NAME, never
+# these, so neither can remove the other's files.
+name_run() {
+    local id
+    id="$(date -u +%Y%m%d%H%M%S)-$(py 'import secrets; print(secrets.token_hex(4))')"
+    [[ "$id" =~ ^[0-9]{14}-[0-9a-f]{8}$ ]] || die "unexpected run ID '$id'"
+    RUN_TAG="proxmox-base-build=$id"
+    RUN_NAME="$NAME-$id"
 }
 
 # --- config: only the PVE_ keys come back, as in build_image.sh ------------
@@ -270,12 +282,11 @@ on_exit() {
     exit "$status"
 }
 
-# Choose this run's construction marker, RUN_TAG, and clean up on every exit
-# from here on. qm create writes the marker into the description, so the VM is
-# recognised by what the node holds, not by a flag set after a call returns: a
-# create that succeeds but whose SSH session drops, or a run interrupted while
-# qm create runs, still leaves a VM this run can prove is its own. The marker
-# stays until the VM is a template.
+# Clean up on every exit from here on. qm create writes RUN_TAG into the
+# description, so the VM is recognised by what the node holds, not by a flag
+# set after a call returns: a create that succeeds but whose SSH session
+# drops, or a run interrupted while qm create runs, still leaves a VM this run
+# can prove is its own. The marker stays until the VM is a template.
 #
 # The caller sets VM_ARMED=1 before qm create, and RUN_FILE_ARMED=1 before it
 # writes its file on the node (user-data snippet, answer-file ISO), so an
@@ -283,8 +294,6 @@ on_exit() {
 # is confirmed: remove_run_file, the caller's, deletes that file and clears
 # RUN_FILE_ARMED, or reports the failure and returns non-zero.
 arm_cleanup() {
-    RUN_TAG="proxmox-base-build=$(date -u +%Y%m%d%H%M%S)-$(py 'import secrets; print(secrets.token_hex(4))')"
-    [[ "$RUN_TAG" =~ ^proxmox-base-build=[0-9]{14}-[0-9a-f]{8}$ ]] || die "unexpected run marker '$RUN_TAG'"
     VM_ARMED=0
     RUN_FILE_ARMED=0
     trap on_exit EXIT

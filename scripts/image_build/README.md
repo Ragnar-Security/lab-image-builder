@@ -774,7 +774,11 @@ checked again between `qm stop` and `qm destroy`. Any other guest at that
 VMID is reported and left alone; the error names the VMID and the marker, so
 a VM the run could not destroy (a lost connection, say) can be identified
 and removed by hand. The snippet is deleted on every exit; if the node cannot
-confirm it is gone, the run exits non-zero with an error naming its path.
+confirm it is gone, the run exits non-zero with an error naming its path. Its
+name carries the run's `<time>-<random>` too, so two runs for one release and
+date never write or delete the same file. A run stopped with `kill -9` leaves
+its snippet and its VM; delete both by hand.
+
 
 **Rebuilding for a new point release.** Ubuntu publishes a new dated image
 for each point release and between them for security updates. To move a
@@ -880,8 +884,11 @@ Options: `--os` (default `ws2022`), `--iso` (default
 the ISOs sit on another storage), `--iso-store` (a storage with the `iso`
 content type for the run's own answer-file ISO, default `local`), `--vmid`,
 `--date`, `--disk` (default `40G`) and `--skip-updates`. VMID choice, the
-16 GiB memory floor, the construction marker and the cleanup on failure
-work as for the Linux base.
+16 GiB memory floor, the construction marker, the per-run name of the answer
+ISO, the last config read (here for CD drives) and the cleanup on failure
+work as for the Linux base. The answer ISO holds the install password, so
+delete one left by a run stopped with `kill -9`
+(`base-<os>-<date>-<time>-<random>-answer.iso`).
 
 **`--os`.** The release selects four things, and nothing else changes:
 
@@ -894,8 +901,8 @@ work as for the Linux base.
 The image name is the evaluation ISO's `install.wim` name for Standard with
 Desktop Experience; each of the three evaluation ISOs holds Standard and
 Datacenter, Core and Desktop Experience. `--os ws2022` prints and does
-exactly what the script did before `--os` existed (a test holds its dry run
-to a recorded copy).
+exactly what the script did before `--os` existed, except for the names of
+the run's own files (a test holds its dry run to a recorded copy).
 
 Windows Server 2016 differs in three ways that matter here, and the base
 closes each:

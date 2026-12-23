@@ -1547,6 +1547,64 @@ def test_windows_install_command_installs_from_stdin(lab_values):
     assert _receive(lv, b"", None, "-Check").returncode == 0
 
 
+# --- build_image.sh: reading a file that a build hands to a later one ----------
+
+def _read_output(root: Path, name: str):
+    r"""The command build_image.sh runs on a Windows build VM, for one file of
+    build-outputs, with `root` in place of C:\image-build."""
+    text = (IMAGE_BUILD / "build_image.sh").read_text(encoding="utf-8")
+    command = re.search(r"OUTPUT_READ_WINDOWS=\"\$\(cat <<'EOF'\n(.*)\nEOF\n\)\"", text).group(1)
+    assert '"' not in command and "%" not in command
+    for old, new in (("@NAME@", name), ("@MARK@", "mark"), ("@MAX@", "1048576"), ("C:\\image-build", str(root))):
+        assert old in command
+        command = command.replace(old, new)
+    if os.name != "nt":
+        command = command.replace("\\", "/")
+    return subprocess.run(_powershell() + ["-Command", command], capture_output=True, timeout=120)
+
+
+@pytest.mark.parametrize("data", [b"\x00\r\n\xff no newline at the end \r", b"\n", os.urandom(1024 * 1024)],
+                         ids=["binary", "one-byte", "1-MiB"])
+def test_windows_output_read_is_exact(tmp_path, data):
+    (tmp_path / "build-outputs").mkdir()
+    (tmp_path / "build-outputs" / "pair.env").write_bytes(data)
+    result = _read_output(tmp_path, "pair.env")
+    assert result.returncode == 0 and result.stderr == b"", result.stderr
+    lines = result.stdout.decode("ascii").splitlines()
+    assert [lines[0], lines[1], lines[3:]] == ["", f"mark begin {len(data)}", ["mark end"]]
+    assert base64.b64decode(lines[2]) == data
+
+
+@pytest.mark.parametrize("name, says", [
+    ("missing", "pair.env"), ("empty", "empty"), ("directory", "not a regular file"),
+    ("too-large", "larger than 1048576 bytes"), ("junction", "junction"), ("symlink", "symbolic link")])
+def test_windows_output_read_refuses(tmp_path, name, says):
+    outputs = tmp_path / "build-outputs"
+    outputs.mkdir()
+    file = outputs / "pair.env"
+    if name == "directory":
+        file.mkdir()
+    elif name in ("empty", "too-large"):
+        file.write_bytes(b"x" * (1024 * 1024 + 1 if name == "too-large" else 0))
+    elif name == "junction":
+        if os.name != "nt":
+            pytest.skip("only Windows has junctions")
+        outputs.rename(tmp_path / "real")
+        (tmp_path / "real" / "pair.env").write_text("secret")
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(outputs), str(tmp_path / "real")], check=True, capture_output=True)
+    elif name == "symlink":
+        (tmp_path / "real").write_text("secret")
+        try:
+            file.symlink_to(tmp_path / "real")
+        except OSError:
+            pytest.skip("this account may not create symbolic links")
+    result = _read_output(tmp_path, "pair.env")
+    assert result.returncode == 1, result.stdout
+    assert result.stdout == b""
+    error = result.stderr.decode(errors="replace")
+    assert "pair.env: " in error and says in " ".join(error.split()), error
+
+
 def test_seal_windows_removes_values_always_and_checks_only_with_lab_values():
     parse = (
         "$ast = [System.Management.Automation.Language.Parser]::ParseFile("

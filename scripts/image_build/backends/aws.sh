@@ -170,21 +170,87 @@ backend_resolve_base() {
   printf '%s\n' "$id"
 }
 
+# AMI $1's name for its root device.
+_aws_root_device() {
+  query /dev/sda1 aws ec2 describe-images --region "$AWS_BUILD_REGION" \
+    --image-ids "$1" --query 'Images[0].RootDeviceName' --output text
+}
+
+# Whether the recipe's disk holds base AMI $1. EC2 refuses a root volume smaller
+# than the snapshot it is made from. The size the AMI maps is usually that of the
+# snapshot, but an AMI may map more: only the snapshot decides.
+_aws_check_disk() {
+  local disk="${AWS_DISK_GB:-$DISK_GB}" what="the size of base $1" root mapped size snapshot
+  check_read root "$what" "" _aws_root_device "$1" || return
+  check_read mapped "$what" "" query "$disk"$'\tsnap-dryrun' \
+    aws ec2 describe-images --region "$AWS_BUILD_REGION" --image-ids "$1" \
+    --query "Images[0].BlockDeviceMappings[?DeviceName=='$root'] | [0].Ebs.[VolumeSize, SnapshotId]" --output text || return
+  IFS=$'\t' read -r size snapshot <<<"$mapped"
+  if is_posint "$size" && [ "$size" -le "$disk" ]; then
+    return 0
+  fi
+  # Most owners of a public AMI do not let others read its snapshot, which AWS
+  # then says does not exist.
+  check_read size "$what (its AMI maps $size GB, and the recipe asks for $disk)" "" query "$disk" \
+    aws ec2 describe-snapshots --region "$AWS_BUILD_REGION" --snapshot-ids "$snapshot" \
+    --query 'Snapshots[0].VolumeSize' --output text || return
+  if ! is_posint "$size"; then
+    check_warning "$what"
+  elif [ "$size" -gt "$disk" ]; then
+    echo "aws: base $1 needs a disk of at least $size GB, and the recipe asks for $disk (DISK_GB, or AWS_DISK_GB for AWS alone)" >&2
+    return 1
+  fi
+}
+
+# Whether the build subnet exists and its zone offers the recipe's type.
+_aws_check_zone() {
+  local zone offered
+  check_read zone "subnet $AWS_BUILD_SUBNET_ID" "(InvalidSubnetID.NotFound)" query zone-dryrun \
+    aws ec2 describe-subnets --region "$AWS_BUILD_REGION" --subnet-ids "$AWS_BUILD_SUBNET_ID" \
+    --query 'Subnets[0].AvailabilityZone' --output text || return
+  check_read offered "whether $zone offers $AWS_INSTANCE_TYPE" "" query "$AWS_INSTANCE_TYPE" \
+    aws ec2 describe-instance-type-offerings --region "$AWS_BUILD_REGION" --location-type availability-zone \
+    --filters "Name=location,Values=$zone" "Name=instance-type,Values=$AWS_INSTANCE_TYPE" \
+    --query 'InstanceTypeOfferings[].InstanceType' --output text || return
+  if [ "$offered" != "$AWS_INSTANCE_TYPE" ]; then
+    echo "aws: AWS does not offer $AWS_INSTANCE_TYPE in $zone, the zone of $AWS_BUILD_SUBNET_ID" >&2
+    return 1
+  fi
+}
+
 # create-image's block device mappings for the base's extra volumes (JSON
 # entries, comma-separated); set by backend_start, empty when it maps none.
 _AWS_IMAGE_MAPPINGS=""
 
+backend_check_recipe() {
+  local bad=0 rc group
+  if [[ "$AWS_INSTANCE_TYPE" =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]]; then
+    rc=0
+    _aws_check_zone || rc=$?
+    [ "$rc" -ne 1 ] || bad=1
+  else
+    echo "aws: AWS_INSTANCE_TYPE must look like t3.small (got '$AWS_INSTANCE_TYPE')" >&2
+    bad=1
+  fi
+  rc=0
+  check_read group "security group $AWS_BUILD_SG_ID" "(InvalidGroup.NotFound)" query "$AWS_BUILD_SG_ID" \
+    aws ec2 describe-security-groups --region "$AWS_BUILD_REGION" --group-ids "$AWS_BUILD_SG_ID" \
+    --query 'SecurityGroups[0].GroupId' --output text || rc=$?
+  [ "$rc" -ne 1 ] || bad=1
+  rc=0
+  _aws_check_disk "$1" || rc=$?
+  [ "$rc" -ne 1 ] || bad=1
+  return "$bad"
+}
+
 backend_start() {
   local base="$2" pubkey_file="$3" pubkey root volumes device size delete mappings specs user_data iid host
   local key_re='^ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._:-]+)?$'
-  [[ "$AWS_INSTANCE_TYPE" =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]] \
-    || die "aws: AWS_INSTANCE_TYPE must look like t3.small (got '$AWS_INSTANCE_TYPE')"
   pubkey="$(cat "$pubkey_file")"
   [[ "$pubkey" =~ $key_re ]] || die "aws: $pubkey_file is not a one-line OpenSSH public key"
 
   # The root volume is sized on the AMI's own root device name.
-  capture root query /dev/sda1 aws ec2 describe-images --region "$AWS_BUILD_REGION" \
-    --image-ids "$base" --query 'Images[0].RootDeviceName' --output text
+  capture root _aws_root_device "$base"
   [[ "$root" =~ ^/dev/[a-z0-9]+$ ]] || die "aws: cannot read the root device of $base (got '$root')"
   mappings="{\"DeviceName\":\"$root\",\"Ebs\":{\"VolumeSize\":${AWS_DISK_GB:-$DISK_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}"
 

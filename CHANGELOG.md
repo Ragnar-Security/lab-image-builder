@@ -138,6 +138,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that deletes it. Proxmox only so far: the other backends refuse the key
   before anything starts. Recipes without it build as before. See "Proof: boot
   the saved image" in `scripts/image_build/README.md`.
+- `build_image.sh --check <recipe.env> <backend>` finds what would fail a build
+  without starting one: a base that is not there, a disk that does not fit it, a
+  storage, node, subnet, security group or machine type that is missing. It
+  lists every problem and changes nothing. Every build runs the same checks
+  first. A check that gets no answer, for lack of a permission for example, only
+  warns. Azure has no checks of its own yet. See "Check a recipe before you
+  build it" in `scripts/image_build/README.md`.
 
 ### Changed
 

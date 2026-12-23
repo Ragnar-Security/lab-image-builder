@@ -13,13 +13,15 @@ image IDs or keys. Those go in `config.env`, which is untracked.
 
 ```
 build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
+build_image.sh --check [--catalog-dir DIR] <recipe.env> <backend>
 build_image.sh --reap <backend> [--dry-run]
 ```
 
 `<backend>` is `proxmox`, `aws`, `gcp` or `azure`. A build runs these steps in order:
 
 1. Read the recipe and the config, and check them. Name the image.
-2. Resolve the base image or template for the backend.
+2. Resolve the base image or template for the backend, and look for what would
+   fail the build later. See "Check a recipe before you build it".
 3. Start a build VM from it, with a fresh SSH key made for this run, and wait
    until SSH answers three times in a row, 10 seconds apart (a failed answer
    starts the count again).
@@ -107,6 +109,36 @@ the portal has no Azure backend: it knows `proxmox`, `aws` and `gcp`
 names any other backend as an unknown backend. An Azure image built here is
 for use outside the portal.
 
+### Check a recipe before you build it
+
+```bash
+build_image.sh --check /path/to/recipe.env proxmox
+```
+
+`--check` does steps 1 and 2 above and stops. It reads the platform for real
+and changes nothing there or in the recipe's repo: no VM, no key, no log. It
+prints every problem the backend finds, not only the first. Exit 0 means that it
+found none, 1 that the build would fail (or that the base cannot be found), and
+2 that the recipe, the config or the options are refused, as in a build. A dirty
+repo is only a warning. `--check` does not go with `--dry-run`, which is the
+opposite: it prints every command and asks the platform nothing.
+
+Every build runs the same checks before it starts a VM.
+
+| Backend | What is checked |
+|---|---|
+| Proxmox | `DISK_GB` equals the base template's disk; a VMID pair is free; both nodes answer over SSH; `PVE_STORAGE` is active on `PVE_NODE` and `PVE_REPLICA_STORAGE` on `PVE_REPLICA_NODE`; for a recipe with `PROOF`, `PVE_BUILD_BRIDGE` exists on `PVE_REPLICA_NODE`. |
+| AWS | The subnet and the security group exist; the subnet's zone offers `AWS_INSTANCE_TYPE`; the root disk is not smaller than the snapshot of the base's root volume. |
+| GCP | The subnet exists in the zone's region; `GCP_MACHINE_TYPE` exists in the zone; the boot disk is not smaller than the base image. |
+| Azure | Nothing more than the base. |
+
+Only a definite answer stops a build. A check that gets none, because the
+account may not make that read for example, prints `WARNING: could not check
+...` and the build goes on. Two cases always end that way: a custom GCP machine
+type, and a disk smaller than what a public AMI maps, whose owner lets nobody
+read its snapshot (EC2 most likely refuses that disk). On Proxmox there is no
+check of free space: thin storage does not say what a build will need.
+
 ### Output and exit codes
 
 Stdout carries only the `templates.yaml` lines (for `--reap`, the IDs it
@@ -115,7 +147,7 @@ reaped). Everything else, including every `DRY-RUN:` line, goes to stderr.
 | Exit | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a malformed `AWS_INSTANCE_TYPE`, a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
+| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a problem that the checks before the build found (see "Check a recipe before you build it"), a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
 | 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an invalid image name, a config that sets a recipe key, or a config the backend's `backend_check_config` rejects. |
 | 129, 130, 143 | Hung up (HUP), interrupted (INT) or terminated (TERM); the trap still ran |
 
@@ -512,10 +544,9 @@ SYSTEM:
 - Windows images differ in size per platform, so set the disk per backend:
   `DISK_GB=40` for Proxmox (`base-ws2022`), `GCP_DISK_GB=50`
   (`windows-cloud/windows-2022`), `AZURE_DISK_GB=127` (the Windows Server
-  marketplace images). On AWS the builder passes `AWS_DISK_GB` (or `DISK_GB`)
-  to `run-instances` unchecked, and EC2 refuses a root volume smaller than the
-  AMI's snapshot, so set `AWS_DISK_GB` when `DISK_GB` is smaller than the
-  Windows AMI's root volume.
+  marketplace images). EC2 refuses a root volume smaller than the AMI's
+  snapshot, so set `AWS_DISK_GB` when `DISK_GB` is smaller than the Windows
+  AMI's root volume. For an AMI of another owner the checks can only warn.
 - The payload reaches `C:\image-build` as `payload.tgz`, with
   `expand_payload.ps1` beside it. It is extracted with `tar.exe` where
   Windows has it (Server 2019 and later); where it does not (Server 2016 and
@@ -573,12 +604,13 @@ functions. The full text is in the header of `build_image.sh`.
 | `backend_destroy_id <id>` | Re-check the tag through `query`, then destroy through `mutate`. |
 | `backend_templates_yaml <image_id>` | Print the `templates.yaml` lines. |
 
-Two optional parts, used by Azure only so far:
+Three optional parts. Azure has the first two, the other backends the third:
 
 | Optional | Job |
 |---|---|
 | `BACKEND_RECIPE_KEYS` | Space-separated recipe keys (each one of the core's optional keys) this backend requires. A build whose recipe lacks one stops with exit 2. Azure sets `AZURE_VM_SIZE`. |
 | `backend_reboot` | Reboot the build VM when a setup pass exits 100, instead of the core's in-guest reboot command. The core then waits for a new boot ID over SSH as always. |
+| `backend_check_recipe <base_id>` | Look for what would fail this build later. Read-only, through `query`. Print every problem and return non-zero if there is one; for a read that got no answer, warn and go on. `check_read` does both for a read whose error says whether the thing exists, `check_warning` prints the warning. |
 
 Four more make a proof possible. A backend without the first three refuses a
 recipe that sets `PROOF`:
@@ -715,8 +747,8 @@ do both get the image's name. SSH to both goes through `root@PVE_HOST`.
 
 **Disk size.** The backend does not resize, so every Proxmox image has the
 base template's disk size. `DISK_GB` must equal it: before cloning, the build
-reads the base's `scsi0` size and stops (exit 1, nothing cloned) if it
-differs from `DISK_GB`. Set `DISK_GB` to the base's size, or build a base of
+(and `--check`) reads the base's `scsi0` size and stops (exit 1, nothing cloned)
+if it differs from `DISK_GB` or cannot be read. Set `DISK_GB` to the base's size, or build a base of
 the wanted size: `proxmox_base_ubuntu.sh --disk` sets it. The size may be
 written in K, M, G or T (`20480M` is 20 GiB); it matches `DISK_GB` only when
 it is exactly that many GiB, so `20.5G` never does.

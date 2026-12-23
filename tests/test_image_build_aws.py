@@ -125,14 +125,54 @@ def text(v):
 query = opts.get("--query", [""])[0]
 op = words[1:] if words[:1] == ["ec2"] else None
 
+# FAKE_AWS_MISSING: what AWS does not have (subnet, sg, type, snapshot). FAKE_AWS_DENY:
+# the operations the caller may not call.
+missing = os.environ.get("FAKE_AWS_MISSING", "").split()
+if op and op[0] in os.environ.get("FAKE_AWS_DENY", "").split():
+    fail("An error occurred (UnauthorizedOperation) when calling the operation: You are not authorized", 254)
+
+
+def expect(wanted):
+    if query != wanted:
+        fail("unknown %s query %r" % (op[0], query))
+
 if op == ["describe-images"] and "--owners" in opts:
     if query != "sort_by(Images, &CreationDate)[-1].ImageId":
         fail("unknown describe-images query %r" % query)
     print(os.environ.get("FAKE_AWS_BASE", "@BASE_AMI@"))
+elif op == ["describe-subnets"]:
+    expect("Subnets[0].AvailabilityZone")
+    if "subnet" in missing:
+        fail("An error occurred (InvalidSubnetID.NotFound) when calling the DescribeSubnets operation: "
+             "The subnet ID '%s' does not exist" % one("--subnet-ids"), 254)
+    print("eu-north-1a")
+elif op == ["describe-security-groups"]:
+    expect("SecurityGroups[0].GroupId")
+    if "sg" in missing:
+        fail("An error occurred (InvalidGroup.NotFound) when calling the DescribeSecurityGroups operation: "
+             "The security group '%s' does not exist" % one("--group-ids"), 254)
+    print(one("--group-ids"))
+elif op == ["describe-instance-type-offerings"]:
+    expect("InstanceTypeOfferings[].InstanceType")
+    if one("--location-type") != "availability-zone" or opts["--filters"][0] != "Name=location,Values=eu-north-1a":
+        fail("not asked about the subnet's zone")
+    print("" if "type" in missing else opts["--filters"][1][len("Name=instance-type,Values="):])
+elif op == ["describe-snapshots"]:
+    expect("Snapshots[0].VolumeSize")
+    if "snapshot" in missing:
+        # Also what AWS says of a snapshot that the caller may not see.
+        fail("An error occurred (InvalidSnapshot.NotFound) when calling the DescribeSnapshots operation: "
+             "The snapshot '%s' does not exist." % one("--snapshot-ids"), 254)
+    if one("--snapshot-ids") != "snap-0123456789abcdef0":
+        fail("unknown snapshot")
+    print(os.environ.get("FAKE_AWS_SNAPSHOT_GB", os.environ.get("FAKE_AWS_ROOT_GB", "8")))
 elif op == ["describe-images"] and "--image-ids" in opts:
     ami = one("--image-ids")
     if query == "Images[0].RootDeviceName":
         print(os.environ.get("FAKE_AWS_ROOT_DEVICE", "/dev/sda1"))
+    elif query == ("Images[0].BlockDeviceMappings[?DeviceName=='%s'] | [0].Ebs.[VolumeSize, SnapshotId]"
+                   % os.environ.get("FAKE_AWS_ROOT_DEVICE", "/dev/sda1")):
+        print(os.environ.get("FAKE_AWS_ROOT_GB", "8") + "\tsnap-0123456789abcdef0")
     elif query == "Images[0].BlockDeviceMappings[?Ebs].[DeviceName, Ebs.VolumeSize, Ebs.DeleteOnTermination]":
         print(os.environ.get("FAKE_AWS_ROOT_DEVICE", "/dev/sda1") + "\t8\tTrue")
         # FAKE_AWS_EXTRA_VOLUMES="<device>:<GiB>:<True|False> ...": the AMI's
@@ -274,6 +314,64 @@ def _run_id(stderr: str) -> str:
 # --- builds against the fake ------------------------------------------------------
 
 
+# The reads of the checks before a build, when they find nothing.
+CHECK_OPS = ["describe-subnets",
+             "describe-instance-type-offerings",
+             "describe-security-groups",
+             "describe-images",            # the base's root device
+             "describe-images"]            # that device's size
+
+
+def test_check_starts_nothing(tmp_path):
+    env, recipe = _aws_env(tmp_path)
+    result = _build(env, "--check", recipe, "aws")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    assert _ops(tmp_path) == ["describe-images", *CHECK_OPS]
+    assert not Path(env["FAKE_AWS_STATE"]).exists()
+
+
+@pytest.mark.parametrize("keys, extra, problems", [
+    ({}, {"FAKE_AWS_MISSING": "subnet sg"}, (f"subnet {SUBNET} does not exist", f"security group {SG} does not exist")),
+    ({}, {"FAKE_AWS_MISSING": "type", "FAKE_AWS_ROOT_GB": "30"},
+     ("AWS does not offer t3.small in eu-north-1a", "at least 30 GB, and the recipe asks for 20")),
+    ({"AWS_INSTANCE_TYPE": "t3 small", "AWS_DISK_GB": "25"}, {"FAKE_AWS_ROOT_GB": "30"},
+     ("AWS_INSTANCE_TYPE must look like t3.small", "at least 30 GB, and the recipe asks for 25")),
+], ids=["network", "type-and-disk", "malformed-type"])
+def test_check_lists_every_problem(tmp_path, keys, extra, problems):
+    env, recipe = _aws_env(tmp_path, **keys)
+    env.update(extra)
+    for args in (("--check",), ()):
+        result = _build(env, *args, recipe, "aws")
+        assert result.returncode == 1, (args, result.stderr)
+        for problem in problems:
+            assert problem in result.stderr, (args, result.stderr)
+        assert "run-instances" not in _ops(tmp_path), args
+
+
+@pytest.mark.parametrize("extra", [
+    {"FAKE_AWS_DENY": "describe-subnets describe-security-groups"},
+    {"FAKE_AWS_DENY": "describe-instance-type-offerings"},
+    # The size the AMI maps is only a default, so what it is made from decides.
+    # Its owner may not let others read that.
+    {"FAKE_AWS_MISSING": "snapshot", "FAKE_AWS_ROOT_GB": "30"},
+], ids=["network", "type", "snapshot"])
+def test_check_without_an_answer_does_not_refuse(tmp_path, extra):
+    env, recipe = _aws_env(tmp_path)
+    env.update(extra)
+    result = _build(env, recipe, "aws")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: could not check" in result.stderr, result.stderr
+
+
+def test_base_that_maps_more_than_its_snapshot_holds_is_not_refused(tmp_path):
+    env, recipe = _aws_env(tmp_path)
+    env.update(FAKE_AWS_ROOT_GB="30", FAKE_AWS_SNAPSHOT_GB="8")
+    result = _build(env, recipe, "aws")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+
+
 def test_aws_run_instances_tags_and_network(tmp_path):
     env, recipe = _aws_env(tmp_path)
     env["FAKE_AWS_ROOT_DEVICE"] = "/dev/xvda"  # read from the AMI, never assumed
@@ -333,6 +431,8 @@ def test_aws_every_volume_the_ami_maps_is_deleted_on_termination(tmp_path):
     env["FAKE_AWS_EXTRA_VOLUMES"] = "/dev/sdf:None:False"
     result = _build(env, recipe, "aws")
     assert result.returncode == 1 and "cannot read the EBS volumes" in result.stderr, result.stderr
+    # No instance ID was recorded, and the lookup by this run's tag finds none.
+    assert _ops(tmp_path / "unreadable")[-1] == "describe-instances"
     assert "run-instances" not in _ops(tmp_path / "unreadable")
 
 
@@ -342,6 +442,7 @@ def test_aws_order_save_and_templates(tmp_path):
     assert result.returncode == 0, result.stderr
     assert _ops(tmp_path) == [
         "describe-images",                 # resolve base
+        *CHECK_OPS,
         "describe-images",                 # its root device
         "describe-images",                 # its EBS volumes
         "run-instances",
@@ -512,7 +613,7 @@ def test_aws_unrecorded_instance_found_by_run_tag(tmp_path):
     world = json.loads(Path(env["FAKE_AWS_STATE"]).read_text())["instances"]
     assert world[INSTANCE]["state"] == "terminated"
     assert world[FOREIGN]["state"] == "running"
-    assert _ops(tmp_path) == ["describe-images", "describe-images", "describe-images", "run-instances",
+    assert _ops(tmp_path) == ["describe-images", *CHECK_OPS, "describe-images", "describe-images", "run-instances",
                               "describe-instances",          # lookup by run tag
                               "describe-instances",          # ownership re-check
                               "terminate-instances", "wait instance-terminated"]
@@ -529,9 +630,10 @@ def test_aws_unrecorded_instance_found_by_run_tag(tmp_path):
     _seed(env, {FOREIGN: {"state": "running", "ip": None,
                           "tags": {"image-build": "ib-202601010000-ffff",
                                    "image-build-expires": "202601010400"}}})
-    recipe.write_text(recipe.read_text().replace("AWS_INSTANCE_TYPE=t3.small", "AWS_INSTANCE_TYPE='t3 small'"))
+    env["FAKE_AWS_EXTRA_VOLUMES"] = "/dev/sdf:None:False"  # Stops the start before the launch.
     result = _build(env, recipe, "aws")
     assert result.returncode == 1
+    assert _ops(tmp_path / "none")[-1] == "describe-instances"
     assert "terminate-instances" not in _ops(tmp_path / "none")
     world = json.loads(Path(env["FAKE_AWS_STATE"]).read_text())["instances"]
     assert world[FOREIGN]["state"] == "running"
@@ -545,8 +647,8 @@ def test_aws_image_wait_retries_while_pending(tmp_path):
     result = _build(env, recipe, "aws")
     assert result.returncode == 0, result.stderr
     assert _ops(tmp_path).count("wait image-available") == 3
-    # The base, its root device, its volumes, and two state checks.
-    assert _ops(tmp_path).count("describe-images") == 3 + 2
+    # The base, its root device, its volumes, the check's two, and two state checks.
+    assert _ops(tmp_path).count("describe-images") == 3 + 2 + 2
     assert result.stdout.rstrip("\n").splitlines()[-1].startswith(f'aws: {{image_id: "{NEW_AMI}"')
 
 
@@ -691,6 +793,7 @@ class _Ec2Stub:
                                       "created": "2026-05-01T00:00:00.000Z", "owner": "self"},
         }
         self.instances = {}
+        self.snapshots = {"snap-01": 8, "snap-02": 100}
 
     # -- helpers --
     @staticmethod
@@ -758,6 +861,32 @@ class _Ec2Stub:
                 "<volumeSize>100</volumeSize><deleteOnTermination>false</deleteOnTermination></ebs></item>"
                 "</blockDeviceMapping></item>")
         return 200, _resp("DescribeImages", "<imagesSet>" + "".join(items) + "</imagesSet>")
+
+    def _DescribeSubnets(self, p):
+        if self._list(p, "SubnetId") != [SUBNET]:
+            return 400, _error("InvalidSubnetID.NotFound", "The subnet ID does not exist")
+        return 200, _resp("DescribeSubnets", f"<subnetSet><item><subnetId>{SUBNET}</subnetId>"
+                          f"<availabilityZone>{REGION}a</availabilityZone></item></subnetSet>")
+
+    def _DescribeSecurityGroups(self, p):
+        if self._list(p, "GroupId") != [SG]:
+            return 400, _error("InvalidGroup.NotFound", "The security group does not exist")
+        return 200, _resp("DescribeSecurityGroups",
+                          f"<securityGroupInfo><item><groupId>{SG}</groupId></item></securityGroupInfo>")
+
+    def _DescribeInstanceTypeOfferings(self, p):
+        flt = self._filters(p)
+        assert p["LocationType"] == "availability-zone" and flt["location"] == [f"{REGION}a"]
+        items = "".join(f"<item><instanceType>{t}</instanceType><locationType>availability-zone</locationType>"
+                        f"<location>{REGION}a</location></item>"
+                        for t in flt["instance-type"] if t in ("t3.small", "t3.large"))
+        return 200, _resp("DescribeInstanceTypeOfferings",
+                          f"<instanceTypeOfferingSet>{items}</instanceTypeOfferingSet>")
+
+    def _DescribeSnapshots(self, p):
+        (snapshot,) = self._list(p, "SnapshotId")
+        return 200, _resp("DescribeSnapshots", f"<snapshotSet><item><snapshotId>{snapshot}</snapshotId>"
+                          f"<volumeSize>{self.snapshots[snapshot]}</volumeSize></item></snapshotSet>")
 
     def _RunInstances(self, p):
         tags = {}
@@ -939,6 +1068,32 @@ def test_real_cli_linux_build(tmp_path, ec2_stub):
     assert ec2_stub.instances[iid]["state"] == "terminated"
     assert [p["InstanceId.1"] for p in _actions(ec2_stub, "TerminateInstances")] == [iid]
     assert "lab-playground-site" not in json.dumps(ec2_stub.requests)
+
+
+@real_cli
+def test_real_cli_check(tmp_path, ec2_stub):
+    env, recipe = _real_env(tmp_path / "ok", ec2_stub)
+    result = _build(env, "--check", recipe, "aws")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    assert {p["Action"] for p in ec2_stub.requests} == {
+        "DescribeImages", "DescribeSubnets", "DescribeInstanceTypeOfferings", "DescribeSecurityGroups"}
+
+    env, recipe = _real_env(tmp_path / "type", ec2_stub, AWS_INSTANCE_TYPE="x9.huge", DISK_GB="4")
+    config = Path(env["IMAGE_BUILD_CONFIG"])
+    config.write_text(config.read_text().replace(SG, "sg-0"))
+    result = _build(env, "--check", recipe, "aws")
+    assert result.returncode == 1, result.stderr
+    for problem in (f"AWS does not offer x9.huge in {REGION}a", "security group sg-0 does not exist",
+                    "at least 8 GB, and the recipe asks for 4"):
+        assert problem in result.stderr, result.stderr
+
+    env, recipe = _real_env(tmp_path / "subnet", ec2_stub)
+    config = Path(env["IMAGE_BUILD_CONFIG"])
+    config.write_text(config.read_text().replace(SUBNET, "subnet-0"))
+    result = _build(env, "--check", recipe, "aws")
+    assert result.returncode == 1 and "subnet subnet-0 does not exist" in result.stderr, result.stderr
+    assert ec2_stub.instances == {}
 
 
 @real_cli

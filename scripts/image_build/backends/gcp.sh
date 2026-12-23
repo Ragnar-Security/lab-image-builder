@@ -82,6 +82,43 @@ backend_resolve_base() {
   printf '%s\n' "$out"
 }
 
+# Whether the recipe's disk holds base image $1 (its selfLink). GCE refuses a
+# boot disk smaller than the image.
+_gcp_check_disk() {
+  local disk="${GCP_DISK_GB:-$DISK_GB}" project size
+  project="${1#*projects/}"
+  check_read size "the size of base ${1##*/}" "" query "$disk" \
+    gcloud compute images describe "$1" --project "${project%%/*}" --format 'value(diskSizeGb)' || return
+  if ! is_posint "$size"; then
+    check_warning "the size of base ${1##*/}"
+  elif [ "$size" -gt "$disk" ]; then
+    echo "gcp: base ${1##*/} needs a disk of at least $size GB, and the recipe asks for $disk (DISK_GB, or GCP_DISK_GB for GCP alone)" >&2
+    return 1
+  fi
+}
+
+backend_check_recipe() {
+  local bad=0 rc=0 region="${GCP_BUILD_ZONE%-*}" found
+  check_read found "subnet $GCP_BUILD_SUBNET in $region" "subnetworks/${GCP_BUILD_SUBNET##*/}' was not found" query "$GCP_BUILD_SUBNET" \
+    gcloud compute networks subnets describe "$GCP_BUILD_SUBNET" --project "$GCP_BUILD_PROJECT" \
+    --region "$region" --format 'value(name)' || rc=$?
+  [ "$rc" -ne 1 ] || bad=1
+  rc=0
+  if [[ "$GCP_MACHINE_TYPE" == *custom-* ]]; then
+    # Made to measure: no list has to name it.
+    check_warning "custom machine type $GCP_MACHINE_TYPE"
+  else
+    check_read found "machine type $GCP_MACHINE_TYPE in $GCP_BUILD_ZONE" "machineTypes/$GCP_MACHINE_TYPE' was not found" query "$GCP_MACHINE_TYPE" \
+      gcloud compute machine-types describe "$GCP_MACHINE_TYPE" --project "$GCP_BUILD_PROJECT" \
+      --zone "$GCP_BUILD_ZONE" --format 'value(name)' || rc=$?
+    [ "$rc" -ne 1 ] || bad=1
+  fi
+  rc=0
+  _gcp_check_disk "$1" || rc=$?
+  [ "$rc" -ne 1 ] || bad=1
+  return "$bad"
+}
+
 # The Windows startup script, with the build key on its first line.
 _gcp_windows_startup_script() {
   printf "\$buildKey = '%s'\n" "$1"

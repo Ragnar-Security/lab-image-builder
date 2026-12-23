@@ -63,6 +63,9 @@ NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls",
 # FAKE_PVE_LOST_REPLY=<the same> lets it do its work and then reports a failure;
 # FAKE_PVE_UNREACHABLE=<node> makes every ssh to that node fail.
 # FAKE_PVE_SCP=fail|hang: the transfer stops with only part of the file there.
+# Each node has both storages, and only its own is active. FAKE_PVE_STORAGE_OFF
+# and FAKE_PVE_STORAGE_GONE name one that is active nowhere, or not there.
+# FAKE_PVE_NO_BRIDGE=<node>: that node has no bridge.
 FAKE_PVE = r'''#!/usr/bin/env python3
 import fnmatch, json, os, shlex, shutil, subprocess, sys
 
@@ -208,6 +211,8 @@ if prog == "ls":
     elif w[1:] == ["-d", "/etc/pve/nodes"]:
         # FAKE_PVE_CLUSTERFS_DOWN: pmxcfs is not mounted.
         shown = [] if os.environ.get("FAKE_PVE_CLUSTERFS_DOWN") else ["/etc/pve/nodes"]
+    elif w[1:] == ["-d", "/sys/class/net/vmbrtest"]:
+        shown = [] if os.environ.get("FAKE_PVE_NO_BRIDGE") == node else w[2:]
     else:
         for word in w[1:]:
             m = word.rsplit("/", 1)[-1].split(".")[0]
@@ -235,6 +240,12 @@ elif prog == "pvesh":
         print(json.dumps([{"id": g["type"] + "/" + v, "vmid": int(v), "node": g["node"],
                            "type": g["type"], "name": g["name"], "template": g["template"],
                            "status": g["status"]} for v, g in guests.items()]))
+    elif w[2] == "/nodes/%s/storage" % node:
+        own = {"pve": "build-store", "pve2": "replica-store"}[node]
+        print(json.dumps([{"storage": s, "type": "lvmthin", "enabled": 1,
+                           "active": int(s == own and s != os.environ.get("FAKE_PVE_STORAGE_OFF"))}
+                          for s in ("build-store", "replica-store")
+                          if s != os.environ.get("FAKE_PVE_STORAGE_GONE")]))
     elif w[2] == "/cluster/nextid":
         print(os.environ.get("FAKE_PVE_NEXTID", "100"))
     elif w[2].startswith("/nodes/") and w[2].endswith("/config"):
@@ -669,6 +680,71 @@ def test_proxmox_unreadable_base_disk_size_refused(tmp_path):
     result = _build(env, recipe, "proxmox")
     assert result.returncode == 1
     assert _clones(tmp_path / "none") == []
+
+
+def test_check_starts_nothing(tmp_path):
+    env, recipe = _pve_env(tmp_path, _cluster(), PROOF="verify")
+    result = _build(env, "--check", recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING" not in result.stderr, result.stderr
+    assert _state(tmp_path) == _cluster()
+    commands = _pve_cmds(tmp_path)
+    assert commands and {c.split()[0] for c in commands} == {"pvesh", "ls"}
+    assert all(c.startswith(("pvesh get ", "ls -d ")) for c in commands), commands
+
+
+def _all_taken() -> dict:
+    return _cluster(**{str(v): _guest("pve", f"g{v}") for v in range(8000, 8500) if v != BASE_VMID})
+
+
+# name: (guests, recipe keys, environment, what each of the two problems says)
+CHECK_FAULTS = {
+    "disk-and-vmids": (_all_taken, {"DISK_GB": "40"}, {},
+                       ("DISK_GB is 40G but base template 8100 has a 20G disk", "no free VMID pair")),
+    "storage": (_cluster, {"DISK_GB": "40"}, {"FAKE_PVE_STORAGE_OFF": "build-store"},
+                ("DISK_GB is 40G", "storage build-store is not active on node pve")),
+    "replica-storage": (_cluster, {"DISK_GB": "40"}, {"FAKE_PVE_STORAGE_OFF": "replica-store"},
+                        ("DISK_GB is 40G", "storage replica-store is not active on node pve2")),
+    "no-storage": (_cluster, {}, {"FAKE_PVE_STORAGE_OFF": "build-store", "FAKE_PVE_STORAGE_GONE": "replica-store"},
+                   ("storage build-store is not active on node pve", "node pve2 has no storage replica-store")),
+    "replica-node": (_all_taken, {}, {"FAKE_PVE_UNREACHABLE": "pve2"},
+                     ("no free VMID pair", "cannot reach node pve2 (root@pve2-host.invalid)")),
+    "bridge": (_cluster, {"DISK_GB": "40", "PROOF": "boot"}, {"FAKE_PVE_NO_BRIDGE": "pve2"},
+               ("DISK_GB is 40G", "node pve2 has no bridge vmbrtest")),
+}
+
+
+@pytest.mark.parametrize("name", CHECK_FAULTS)
+def test_check_lists_every_problem(tmp_path, name):
+    guests, keys, extra, problems = CHECK_FAULTS[name]
+    env, recipe = _pve_env(tmp_path, guests(), **keys)
+    env.update(extra)
+    for args in (("--check",), ()):
+        result = _build(env, *args, recipe, "proxmox")
+        assert result.returncode == 1, (args, result.stderr)
+        for problem in problems:
+            assert problem in result.stderr, (args, result.stderr)
+        assert _state(tmp_path) == guests(), args
+
+
+@pytest.mark.parametrize("fail", ["pve pvesh get /nodes/pve/storage", "pve2 pvesh get /nodes/pve2/storage",
+                                  "pve2 ls -d /sys/class/net/vmbrtest"], ids=["storage", "replica-storage", "bridge"])
+def test_check_without_an_answer_does_not_refuse(tmp_path, fail):
+    env, recipe = _pve_env(tmp_path, _cluster(), PROOF="boot")
+    env["FAKE_PVE_FAIL"] = fail
+    result = _build(env, "--check", recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: could not check" in result.stderr, result.stderr
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+
+
+def test_replica_bridge_is_checked_only_for_a_proof(tmp_path):
+    # A build without a proof starts nothing on the replica node.
+    env, recipe = _pve_env(tmp_path, _cluster())
+    env["FAKE_PVE_NO_BRIDGE"] = "pve2"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
 
 
 def test_proxmox_save_replicates_to_plus_500(tmp_path):
@@ -1201,8 +1277,9 @@ def test_reject_before_the_copy_names_one(tmp_path):
     assert set(state) == {*_cluster(), "8000"}
     assert state["8000"]["description"] == _mark(result, "image-failed")
     assert _delete_lines(result) == [("pve-host.invalid", "8000")]
-    # The replica node was not asked for anything, so it need not answer.
-    assert _pve_cmds(tmp_path, "pve2") == []
+    # Past the checks before the build, the replica node was not asked for
+    # anything, so it need not answer.
+    assert [c for c in _pve_cmds(tmp_path, "pve2") if not c.startswith(("pvesh get ", "ls -d "))] == []
 
 
 def test_reject_after_a_failed_copy_names_what_there_is(tmp_path):

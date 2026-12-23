@@ -86,6 +86,18 @@ def test_signal_during_a_hung_read_destroys_the_build_vm(tmp_path, backend, sig)
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
+def test_signal_during_a_hung_check_stops_the_build(tmp_path):
+    # No VM exists yet: there is nothing to destroy.
+    env, recipe = _build_env(tmp_path)
+    env["FAKE_CHECK"] = "ok"
+    rc, stderr, elapsed = _signal_when_hung(tmp_path, _hang(tmp_path, env, "fake-cloud", "check"),
+                                            [recipe, "fake"], signal.SIGTERM)
+    assert rc == 143, stderr
+    assert elapsed < 15, elapsed
+    assert "backend_destroy" not in (tmp_path / "calls.log").read_text()
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
 def test_signal_during_a_hung_reap_read_stops_the_reap(tmp_path):
     env, _recipe = _build_env(tmp_path)
     rc, stderr, elapsed = _signal_when_hung(tmp_path, _hang(tmp_path, env, "fake-cloud", "leftovers"),

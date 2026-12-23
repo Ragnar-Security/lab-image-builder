@@ -39,6 +39,9 @@ for AWS, `gcloud` for GCP, `az` for Azure.
 cp scripts/image_build/config.env.example scripts/image_build/config.env
 # Fill in only the section for your backend. config.env is untracked.
 
+# Finds what would fail a build on the platform. Reads only, starts nothing.
+scripts/image_build/build_image.sh --check path/to/recipe.env aws
+
 # Always dry-run first: prints every command a build would run, runs none.
 scripts/image_build/build_image.sh --dry-run path/to/recipe.env aws
 

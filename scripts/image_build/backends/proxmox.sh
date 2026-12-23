@@ -163,6 +163,10 @@ elif mode == "disksize":
              "no size=<number>K, M, G or T in its config" % args[0], 1)
     gib = Fraction(m.group(1)) * Fraction(1024) ** "KMGT".index(m.group(2)) / 1024 ** 2
     print("%s\t%s" % (gib.numerator if gib.denominator == 1 else "-", size))
+elif mode == "storage":
+    # A node lists every storage of the cluster, also one it does not have.
+    found = [s for s in load() if s.get("storage") == args[0]]
+    print("missing" if not found else "active" if int(found[0].get("active") or 0) == 1 else "inactive")
 elif mode == "expired":
     # A reapable VM carries exactly one image-build tag in the core's RUN_ID
     # format (ib-<yyyymmddhhmm>-<16 hex>, or 4 hex from older builds), and one
@@ -250,6 +254,11 @@ _pve_is_saved() {
 # The base's boot disk (scsi0) size in GB, from its config.
 _pve_base_disk_gb() {
   _pve_config "$1" | _pve_py disksize "$1"
+}
+
+# The state of the selected node's storage: active, inactive or missing.
+_pve_storage_state() {
+  pve pvesh get "/nodes/$(_pve_here NODE)/storage" --output-format json | _pve_py storage "$(_pve_here STORAGE)"
 }
 
 _pve_wait_agent() {
@@ -557,8 +566,84 @@ backend_resolve_base() {
   query "<$1>" _pve_newest_template "$1"
 }
 
+# Whether the storage and, on the replica node of a proof, the bridge are there
+# on node side $1. Returns non-zero, saying why, if the build would fail on it.
+_pve_check_node() {
+  local node storage state rc=0
+  _pve_use_node "$1"
+  node="$(_pve_here NODE)"
+  storage="$(_pve_here STORAGE)"
+  capture state query active _pve_storage_state || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    # The node's tools exit 255 as ssh does, so ask with a command that cannot fail.
+    if ! query "" pve true; then
+      echo "proxmox: cannot reach node $node (root@$(_pve_here HOST)) over SSH" >&2
+      return 1
+    fi
+    check_warning "storage $storage on node $node"
+  fi
+  rc=0
+  case "$state" in
+    missing) echo "proxmox: node $node has no storage $storage" >&2; rc=1 ;;
+    inactive) echo "proxmox: storage $storage is not active on node $node" >&2; rc=1 ;;
+  esac
+  if [ "$1" = replica ] && [ "$PROOF" != off ]; then
+    _pve_check_bridge "$node" || rc=1
+  fi
+  return "$rc"
+}
+
+# A proof VM on the selected node $1 needs the build bridge there.
+_pve_check_bridge() {
+  local rc=0
+  query "" pve ls -d "/sys/class/net/$PVE_BUILD_BRIDGE" >/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    # What ls exits with when the path does not exist.
+    2)
+      echo "proxmox: node $1 has no bridge $PVE_BUILD_BRIDGE, which the proof of the copy there needs" >&2
+      return 1 ;;
+    *) check_warning "bridge $PVE_BUILD_BRIDGE on node $1" ;;
+  esac
+}
+
+# Proxmox does not resize: the image gets the disk of base template $1, so
+# DISK_GB must be that size. The dry-run placeholder is DISK_GB itself, so the
+# check passes there. The query prints the size in whole GiB ("-" when it is not
+# a whole number) and as Proxmox wrote it. A size that cannot be read is refused
+# too: the clone needs that config, and the image must not get another disk than
+# the recipe says.
+_pve_check_disk() {
+  local base_disk base_gb base_written hint
+  if ! capture base_disk query "$DISK_GB"$'\t'"${DISK_GB}G" _pve_base_disk_gb "$1"; then
+    echo "proxmox: cannot compare DISK_GB with the disk of base template $1" >&2
+    return 1
+  fi
+  IFS=$'\t' read -r base_gb base_written <<<"$base_disk"
+  if [ "$base_gb" != "$DISK_GB" ]; then
+    hint="build a base of the wanted size (proxmox_base_ubuntu.sh --disk)"
+    [ "$base_gb" = - ] || hint="set DISK_GB=$base_gb in the recipe, or $hint"
+    echo "proxmox: DISK_GB is ${DISK_GB}G but base template $1 has a $base_written disk. Proxmox images take the base template's disk size: $hint" >&2
+    return 1
+  fi
+}
+
+backend_check_recipe() {
+  local bad=0 rc=0 vmid
+  _pve_check_disk "$1" || bad=1
+  capture vmid query "$_PVE_BLOCK_MIN" _pve_free_vmid || rc=$?
+  case "$rc" in
+    0) ;;
+    1) bad=1 ;;
+    *) check_warning "for a free VMID pair" ;;
+  esac
+  _pve_check_node build || bad=1
+  _pve_check_node replica || bad=1
+  return "$bad"
+}
+
 backend_start() {
-  local run_id="$1" base="$2" key base_disk base_gb base_written hint
+  local run_id="$1" base="$2" key
   key="$(cat "$3")"
   # The key reaches three shells (node, guest exec, guest); admit nothing a
   # shell would read.
@@ -570,18 +655,6 @@ backend_start() {
     || die "proxmox: PVE_MEMORY_MB and PVE_CORES must be positive integers"
   if ! [[ "$base" =~ ^[1-9][0-9]*$ && "$base" -lt 9000 ]] && [ "$DRY_RUN" != 1 ]; then
     die "proxmox: base '$base' is not a VMID below 9000"
-  fi
-
-  # Proxmox does not resize: the image gets the base's disk, so DISK_GB must
-  # be that size. Checked before anything is cloned. The dry-run placeholder
-  # is DISK_GB itself, so the check passes there. The query prints the size in
-  # whole GiB ("-" when it is not a whole number) and as Proxmox wrote it.
-  capture base_disk query "$DISK_GB"$'\t'"${DISK_GB}G" _pve_base_disk_gb "$base"
-  IFS=$'\t' read -r base_gb base_written <<<"$base_disk"
-  if [ "$base_gb" != "$DISK_GB" ]; then
-    hint="build a base of the wanted size (proxmox_base_ubuntu.sh --disk)"
-    [ "$base_gb" = - ] || hint="set DISK_GB=$base_gb in the recipe, or $hint"
-    die "proxmox: DISK_GB is ${DISK_GB}G but base template $base has a $base_written disk. Proxmox images take the base template's disk size: $hint"
   fi
 
   _pve_start_vm "$run_id" "$base"

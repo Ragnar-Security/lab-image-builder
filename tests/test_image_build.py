@@ -684,6 +684,122 @@ def test_dry_run_runs_no_mutation(tmp_path):
     assert result.stdout.rstrip("\n").splitlines()[-1].startswith("fake: {image: ")
 
 
+# --- --check --------------------------------------------------------------------
+
+def _files(root: Path) -> dict:
+    """Every file under root and what it holds."""
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("fake_check", ["ok", ""], ids=["checks", "backend-without-checks"])
+def test_check_starts_nothing(tmp_path, fake_check):
+    env, recipe = _build_env(tmp_path, PROOF="verify")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env.update(FAKE_CHECK=fake_check, IMAGE_BUILD_LOG_DIR=str(logs))
+    before = _files(tmp_path / "course")
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    calls = _calls(tmp_path)
+    # The reads ran for real; nothing else reached a cloud, and no key was made.
+    assert _remote_commands(calls, "fake-cloud") == ["fake-cloud resolve fake-base-*"] + (
+        ["fake-cloud check"] if fake_check else [])
+    assert {line.split(" ", 1)[0] for line in calls.splitlines()} <= {
+        "git", "backend_check_config", "backend_resolve_base", "backend_check_recipe", "fake-cloud"}
+    assert "DRY-RUN" not in result.stderr
+    assert "nothing was started" in result.stderr
+    # Nothing is left behind, on the build host or in the recipe's repo.
+    assert list((tmp_path / "tmp").iterdir()) == [] and list(logs.iterdir()) == []
+    assert _files(tmp_path / "course") == before
+
+
+def test_check_reports_what_the_backend_finds(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    env["FAKE_CHECK"] = "bad"
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    assert "the network is missing" in result.stderr and "the disk is too small" in result.stderr
+    assert result.stdout == ""
+    assert "backend_check_recipe base-1234\n" in _calls(tmp_path)
+    assert "backend_start" not in _calls(tmp_path) and "backend_destroy" not in _calls(tmp_path)
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def test_check_refuses_what_a_build_refuses(tmp_path):
+    # Bad input is still exit 2, and a proof the backend cannot run is bad input.
+    env, recipe = _build_env(tmp_path / "recipe", SETUP="missing.sh")
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 2 and "missing.sh does not exist" in result.stderr, result.stderr
+
+    env, recipe = _build_env(tmp_path / "proof", PROOF="boot")
+    backends = tmp_path / "backends"
+    shutil.copytree(FAKE_BACKENDS, backends)
+    _append(backends / "fake.sh", "unset -f backend_prove_start\n")
+    env["IMAGE_BUILD_BACKENDS_DIR"] = str(backends)
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 2 and "cannot prove an image" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("fault", [{"FAKE_CHECK": "bad"}, {"FAKE_CHECK": "ok", "FAKE_MIDFAIL": "backend_check_recipe"}],
+                         ids=["problems", "failure-inside-the-check"])
+def test_build_runs_the_same_checks_first(tmp_path, fault):
+    env, recipe = _build_env(tmp_path / "bad")
+    env.update(fault)
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    assert "FAILED during check recipe (exit 1); no image was recorded" in result.stderr
+    calls = _calls(tmp_path / "bad")
+    # Nothing was started, so nothing is destroyed.
+    assert "backend_start" not in calls and "backend_destroy" not in calls
+
+    env, recipe = _build_env(tmp_path / "ok")
+    env["FAKE_CHECK"] = "ok"
+    result = _build(env, recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    calls = _calls(tmp_path / "ok")
+    assert calls.index("backend_resolve_base") < calls.index("backend_check_recipe base-1234") \
+        < calls.index("backend_start")
+
+    # A dry run shows the reads of the check, and makes none.
+    env, recipe = _build_env(tmp_path / "dry")
+    env["FAKE_CHECK"] = "ok"
+    result = _build(env, "--dry-run", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert "DRY-RUN: fake-cloud check" in result.stderr
+    assert _remote_commands(_calls(tmp_path / "dry"), "fake-cloud") == []
+
+
+def test_check_reads_a_dirty_repo(tmp_path):
+    # Real git, to prove that not even git's own files in the repo change:
+    # `git status` rewrites the index when a file's times have changed.
+    env, recipe = _build_env(tmp_path)
+    (tmp_path / "bin" / "git").unlink()
+    repo = tmp_path / "course"
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "recipe")
+    os.utime(recipe.parent / "payload" / "verify.sh", (1, 1))
+    (recipe.parent / "payload" / "setup.sh").write_text("changed\n")
+    before = _files(repo)
+    result = _build(env, "--check", recipe, "fake")
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"WARNING: .*is dirty; a build refuses it", result.stderr), result.stderr
+    assert _files(repo) == before
+    # The build itself still refuses.
+    assert _build(env, recipe, "fake").returncode == 2
+
+
+def test_check_goes_with_no_other_mode(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    for args in (("--check", "--dry-run", recipe, "fake"), ("--check", "--reap", "fake"),
+                 ("--reap", "fake", "--check"), ("--check", recipe), ("--check",)):
+        result = _build(env, *args)
+        assert result.returncode == 2, (args, result.stderr)
+        assert "Usage:" in result.stderr and "unknown option" not in result.stderr, (args, result.stderr)
+        assert "backend_" not in _calls(tmp_path), args
+
+
 def test_order_of_operations(tmp_path):
     env, recipe = _build_env(tmp_path, SETUP_PASSES="2")
     result = _build(env, recipe, "fake")

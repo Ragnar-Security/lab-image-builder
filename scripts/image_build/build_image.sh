@@ -3,6 +3,7 @@
 #
 # Usage:
 #   build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
+#   build_image.sh --check [--catalog-dir DIR] <recipe.env> <backend>
 #   build_image.sh --reap <backend> [--dry-run]
 #
 # Exit codes: 0 success, 2 usage or config error (only before the build
@@ -29,6 +30,13 @@
 # placeholder. With --reap, --dry-run still runs the backend's read-only
 # queries for real (a reap plan needs the real leftover list) and prints the
 # destroys instead of running them.
+#
+# --check does what a build does before its VM starts, and stops there: it reads
+# the recipe and the config, resolves the base, and has the backend look for
+# what would fail the build later (backend_check_recipe). Its reads are real, and
+# it changes nothing on the platform or in the recipe's repo. Exit 0 means that
+# no problem was found, 1 that the platform has one, 2 that the input was
+# refused. A dirty repo is only a warning here. Every build runs the same checks.
 #
 # Stdout carries only the templates.yaml lines (or, for --reap, the reaped
 # IDs); everything else goes to stderr.
@@ -119,6 +127,14 @@
 #   BACKEND_RECIPE_KEYS         space-separated recipe keys (from
 #                               RECIPE_OPTIONAL) this backend requires; a
 #                               build whose recipe lacks one stops with exit 2.
+#   backend_check_recipe <base_id>
+#                               looks for what would fail this build once its VM
+#                               runs or its image is saved. Read-only, through
+#                               `query` alone. Prints every problem on stderr and
+#                               returns non-zero if there is one. Only a definite
+#                               answer is a problem: what could not be read is a
+#                               warning (see check_read and check_warning).
+#                               Runs in a child: it must not set variables.
 #   backend_reboot              reboots the build VM when a setup pass exits
 #                               100, instead of the core's in-guest reboot
 #                               command. The core then waits for a new boot
@@ -153,8 +169,9 @@
 # recipe and config key.
 # Helpers a backend uses: mutate <cmd...>, query <placeholder> <cmd...>,
 # die <msg>, and capture <name> <cmd...>, which backend_start, backend_save,
-# backend_reboot and the proof functions use instead of name="$(query ...)": a
-# signal can interrupt it. Tags on every build resource: image-build=$RUN_ID and
+# backend_reboot, backend_check_recipe and the proof functions use instead of
+# name="$(query ...)": a signal can interrupt it. For backend_check_recipe also
+# check_read and check_warning. Tags on every build resource: image-build=$RUN_ID and
 # image-build-expires=$BUILD_EXPIRES_UTC, never lab-playground-site.
 set -euo pipefail
 # Keep errexit inside $(...), where backends are often called.
@@ -188,6 +205,7 @@ CHILD_STOP_SECONDS="${IMAGE_BUILD_CHILD_STOP_SECONDS:-20}"
 DESTROY_TIMEOUT_SECONDS="${IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS:-900}"
 
 DRY_RUN=0
+CHECK=0
 QUERY_LIVE=0
 CHILD_PID=""
 WATCHDOG_PID=""
@@ -218,6 +236,7 @@ config_error() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
 usage() {
   cat >&2 <<'EOF'
 Usage: build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] <recipe.env> <backend>
+       build_image.sh --check [--catalog-dir DIR] <recipe.env> <backend>
        build_image.sh --reap <backend> [--dry-run]
 EOF
   exit 2
@@ -278,6 +297,32 @@ capture() {
   printf -v "$__capture_name" '%s' "$(<"$__capture_file")"
   rm -f "$__capture_file"
   return "$__capture_rc"
+}
+
+# What a check could not find out does not stop a build: it may well work.
+check_warning() { log "WARNING: could not check $1; going on without that check"; }
+
+# check_read <name> <what> <not found> <cmd...>: a read of backend_check_recipe.
+# Sets <name> to what cmd prints. Returns 1, and says so, if cmd failed with the
+# text <not found> in its error, which is how the platform says that <what> does
+# not exist. Any other failure, such as a permission the caller lacks, is no
+# answer: that is a warning, and returns 2. With an empty <not found>, every
+# failure is.
+check_read() {
+  local __check_name="$1" __check_what="$2" __check_not_found="$3" __check_errors __check_rc=0
+  shift 3
+  __check_errors="$(mktemp "$TMP_DIR/check.XXXXXX")"
+  capture "$__check_name" "$@" 2>"$__check_errors" || __check_rc=$?
+  cat "$__check_errors" >&2
+  if [ "$__check_rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ -n "$__check_not_found" ] && grep -qF -- "$__check_not_found" "$__check_errors"; then
+    echo "$BACKEND: $__check_what does not exist" >&2
+    return 1
+  fi
+  check_warning "$__check_what"
+  return 2
 }
 
 # POSIX single-quote one string for a remote shell.
@@ -1069,6 +1114,7 @@ POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --check) CHECK=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --catalog-dir)
       [ $# -ge 2 ] && [ -n "$2" ] || usage
@@ -1097,8 +1143,9 @@ if [ "$DRY_RUN" = 0 ] && ! command -v pgrep >/dev/null 2>&1; then
   config_error "pgrep is required (procps on Linux): the exit trap uses it to stop every process a build or reap started"
 fi
 
+[ "$CHECK" = 0 ] || [ "$DRY_RUN" = 0 ] || usage
 if [ -n "$REAP_BACKEND" ]; then
-  [ "${#POSITIONAL[@]}" -eq 0 ] && [ "$ALLOW_DIRTY" = 0 ] && [ -z "$CATALOG_DIR" ] || usage
+  [ "${#POSITIONAL[@]}" -eq 0 ] && [ "$ALLOW_DIRTY" = 0 ] && [ -z "$CATALOG_DIR" ] && [ "$CHECK" = 0 ] || usage
   reap "$REAP_BACKEND"
   exit $?
 fi
@@ -1188,11 +1235,15 @@ SHA7="${FULL_SHA:0:7}"
 [[ "$SHA7" =~ ^[0-9a-f]{7}$ ]] || config_error "cannot read the recipe repo's commit (got '$FULL_SHA')"
 IMAGE_BUILD_COMMIT="$SHA7"
 # The build log is left out: building one recipe on several backends appends
-# to it before it is committed. Any other change refuses the build.
-REPO_STATUS="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- ":(exclude)$BUILD_LOG_REL")" \
+# to it before it is committed. Any other change refuses the build. Without its
+# optional locks, git does not rewrite the repo's index on the way.
+REPO_STATUS="$(GIT_OPTIONAL_LOCKS=0 git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- ":(exclude)$BUILD_LOG_REL")" \
   || config_error "cannot read the git status of $REPO_ROOT"
 if [ -n "$REPO_STATUS" ]; then
-  if [ "$ALLOW_DIRTY" = 1 ]; then
+  if [ "$CHECK" = 1 ]; then
+    log "WARNING: the recipe repo $REPO_ROOT is dirty; a build refuses it (commit first, or --allow-dirty for a self-test)"
+    IMAGE_BUILD_COMMIT="$SHA7-dirty"
+  elif [ "$ALLOW_DIRTY" = 1 ]; then
     log "WARNING: the recipe repo is dirty; building anyway (--allow-dirty)"
     IMAGE_BUILD_COMMIT="$SHA7-dirty"
   else
@@ -1254,19 +1305,32 @@ done
 # --- build -----------------------------------------------------------------------
 
 make_tmp_dir
-new_run_key
-# The key without its type and comment. A proof looks for it in the image.
-read -r _ BUILD_KEY _ <"$TMP_DIR/key.pub"
-
-if [ "$DRY_RUN" = 1 ]; then
-  log "DRY RUN: nothing that reaches a VM or a cloud is executed"
+if [ "$CHECK" = 1 ]; then
+  log "checking $IMAGE_BUILD_RECIPE@$IMAGE_BUILD_COMMIT on $BACKEND"
+else
+  new_run_key
+  # The key without its type and comment. A proof looks for it in the image.
+  read -r _ BUILD_KEY _ <"$TMP_DIR/key.pub"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRY RUN: nothing that reaches a VM or a cloud is executed"
+  fi
+  log "run $RUN_ID: $IMAGE_BUILD_RECIPE@$IMAGE_BUILD_COMMIT on $BACKEND -> $IMAGE_NAME (expires $BUILD_EXPIRES_UTC UTC)"
 fi
-log "run $RUN_ID: $IMAGE_BUILD_RECIPE@$IMAGE_BUILD_COMMIT on $BACKEND -> $IMAGE_NAME (expires $BUILD_EXPIRES_UTC UTC)"
 
 STEP="resolve base"
 capture BASE_ID backend_resolve_base "$BASE_PATTERN"
 [ -n "$BASE_ID" ] && [[ "$BASE_ID" != *$'\n'* ]] || die "backend_resolve_base '$BASE_PATTERN' must print exactly one ID (got '$BASE_ID')"
 log "base: $BASE_ID"
+
+if declare -F backend_check_recipe >/dev/null; then
+  STEP="check recipe"
+  checked backend_check_recipe "$BASE_ID"
+  [ "$CHECKED_RC" -eq 0 ] || die "$IMAGE_BUILD_RECIPE cannot be built on $BACKEND as things are (see above); nothing was started"
+fi
+if [ "$CHECK" = 1 ]; then
+  log "no problem found; nothing was started"
+  exit 0
+fi
 
 STEP="start build VM"
 STARTED=1

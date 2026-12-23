@@ -54,6 +54,11 @@ NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls",
 # FAKE_PVE_TAKEOVER="<when>|<guest JSON>": VMID 8000 changes hands (a guest of
 # null: it is destroyed) when a command for the build VM contains <when>, or
 # once `qm <when>` that made or changed 8000 is done.
+# In a copy of a saved image, the result file reads "ok", or a finding when the
+# running VM is on the node FAKE_PROOF_FAILS_ON names. Host keys carry the name
+# of the running VM, its run ID, so every VM has its own.
+# FAKE_PVE_FAIL="<node> <command prefix>" makes that node command fail;
+# FAKE_PVE_UNREACHABLE=<node> makes every ssh to that node fail.
 # FAKE_PVE_SCP=fail|hang: the transfer stops with only part of the file there.
 FAKE_PVE = r'''#!/usr/bin/env python3
 import fnmatch, json, os, shlex, shutil, subprocess, sys
@@ -104,10 +109,19 @@ if prog == "ssh":
             print("boot-1")
         with open(os.environ["PVE_STATE"]) as f:
             state = json.load(f)
+        up = [g for g in state["guests"].values() if g["name"].startswith("ib-") and g["status"] == "running"]
+        if "ssh_host_" in cmd:
+            print("ssh-ed25519 AAAA%s root@lab" % up[-1]["name"])
+        if "image-proof" in cmd:
+            bad = up[-1]["node"] == os.environ.get("FAKE_PROOF_FAILS_ON")
+            print("failed\nbuild key present" if bad else "ok")
         takeover(cmd, state)
         with open(os.environ["PVE_STATE"], "w") as f:
             json.dump(state, f)
         sys.exit(0)
+    if nodes[host] == os.environ.get("FAKE_PVE_UNREACHABLE"):
+        print("ssh: connect to host %s port 22: No route to host" % host, file=sys.stderr)
+        sys.exit(255)
     with open(os.environ["PVE_LOG"] + ".remote", "a") as f:
         f.write(nodes[host] + "\t" + cmd + "\0")
     env = dict(os.environ, FAKE_PVE_NODE=nodes[host],
@@ -168,6 +182,10 @@ def local_vm(vmid):
         refuse("Configuration file 'nodes/%s/qemu-server/%s.conf' does not exist" % (node, vmid))
     return g
 
+
+fail = os.environ.get("FAKE_PVE_FAIL")
+if fail and (node + " " + shlex.join(w)).startswith(fail):
+    refuse("FAKE_PVE_FAIL")
 
 # FAKE_PVE_VANISHED=<vmid>: listed by pvesh, but gone for qm and the
 # /etc/pve probe (it was destroyed in between).
@@ -272,8 +290,10 @@ elif prog == "qm":
         print(os.environ["FAKE_PVE_QM_CONFIG_ERROR"], file=sys.stderr)
         done(255)
     g = local_vm(vmid)
-    # A new description is written only to a finished template.
-    if sub in ("start", "shutdown", "stop", "template", "destroy") or (sub == "set" and "--description" not in w):
+    # Without a proof, a new description is written only to a finished template,
+    # which nothing else changes.
+    published = sub == "set" and w[3] == "--description" and w[4].startswith("image=")
+    if sub in ("start", "shutdown", "stop", "template", "destroy") or (sub == "set" and not published):
         log_lock(sub, vmid)
     if sub == "clone":
         new = w[3]
@@ -1041,6 +1061,312 @@ def test_proxmox_node_destroy_absent_means_does_not_exist(tmp_path):
     assert "could not destroy 8003" in result.stderr
     assert "/etc/pve" in result.stderr
     assert _destroys(tmp_path / "pmxcfs") == []
+
+
+# --- a proof: candidates --------------------------------------------------------------
+
+def _proof_env(tmp_path: Path, guests: dict = None, os_family: str = "linux", **recipe):
+    return _pve_env(tmp_path, _cluster() if guests is None else guests, os_family,
+                    **{"PROOF": "verify", **recipe})
+
+
+def _rows(tmp_path: Path) -> list:
+    """(node, words) of every node tool invocation, in order."""
+    return [(n, shlex.split(c)) for n, c in
+            (line.split("\t", 1) for line in (tmp_path / "pve.log").read_text().splitlines())]
+
+
+def _image_name(result) -> str:
+    return re.search(r"on proxmox -> (\S+) ", result.stderr).group(1)
+
+
+def _build_run(result) -> str:
+    return re.search(r"\] run (ib-\S+): ", result.stderr).group(1)
+
+
+def _delete_lines(result) -> list:
+    """(address, VMID) of each delete command printed."""
+    return re.findall(r"ssh root@(\S+) qm destroy (\d+) --purge$", result.stderr, re.M)
+
+
+PROVEN = "docker-host-abc1234-202611010000"
+
+
+@pytest.mark.parametrize("pattern", ["docker-host-*", "*"])
+def test_candidate_is_never_a_base(tmp_path, pattern):
+    # Newer than the proven one: a candidate whose build died, a failed one,
+    # and one this builder has just failed itself.
+    guests = _cluster(**{
+        "8110": _guest("pve", PROVEN, template=1, description=f"image={PROVEN}"),
+        "8111": _guest("pve", "ib-209911080000-0123456789012345", template=1,
+                       description="image-candidate=docker-host-abc1234-209911080000"),
+        "8112": _guest("pve", "ib-209911090000-1234567890123456", template=1,
+                       description="image-failed=docker-host-abc1234-209911090000"),
+    })
+    env, recipe = _proof_env(tmp_path, guests, IMAGE_PREFIX="docker-host", BASE_PROXMOX=pattern)
+    failed = _build(dict(env, FAKE_PROOF_FAILS_ON="pve"), recipe, "proxmox")
+    assert failed.returncode == 1, failed.stderr
+    assert _state(tmp_path)["8000"]["template"] == 1
+
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    # Neither build started from anything but the proven template.
+    assert [c.split()[2] for c in _clones(tmp_path) if c.split()[2] not in ("8000", "8001", "8501")] == ["8110"] * 2
+    assert "[image-build] base: 8110" in failed.stderr and "[image-build] base: 8110" in result.stderr
+
+
+def test_accept_names_both_copies(tmp_path):
+    env, recipe = _pve_env(tmp_path / "off", _cluster())
+    plain = _build(env, recipe, "proxmox")
+    assert plain.returncode == 0, plain.stderr
+    env, recipe = _proof_env(tmp_path / "on")
+    proven = _build(env, recipe, "proxmox")
+    assert proven.returncode == 0, proven.stderr
+
+    def published(sub, result):
+        """Everything another tool sees of the image, without its minute."""
+        name = _image_name(result)
+        state = {v: {k: str(x).replace(name, "<name>") for k, x in g.items()}
+                 for v, g in _state(tmp_path / sub).items()}
+        row = _build_log(tmp_path / sub).read_text().splitlines()[1].split("\t")[1:]
+        return state, result.stdout, [x.replace(name, "<name>") for x in row]
+    assert published("on", proven) == published("off", plain)
+    state = _state(tmp_path / "on")
+    assert state["8000"]["description"] == state["8500"]["description"] == f"image={_image_name(proven)}"
+
+    # The name on the build node, which a base selection reads, comes last, and
+    # only after both copies have been proven.
+    rows = _rows(tmp_path / "on")
+    named = [(i, n, w[2]) for i, (n, w) in enumerate(rows) if w[:2] == ["qm", "set"] and "--name" in w]
+    assert [(n, v) for _, n, v in named] == [("pve2", "8500"), ("pve", "8000")]
+    assert named[0][0] > max(i for i, (_, w) in enumerate(rows) if w[:2] == ["qm", "destroy"])
+
+
+def test_reject_keeps_and_names_both_copies(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PROOF_FAILS_ON"] = "pve2"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1 and result.stdout == "", result.stderr
+    assert "FAILED during proof of pve2:8500: leftovers" in result.stderr, result.stderr
+    state = _state(tmp_path)
+    for vmid in ("8000", "8500"):
+        assert state[vmid]["template"] == 1
+        assert state[vmid]["name"] == _build_run(result)
+        assert state[vmid]["description"] == f"image-failed={_image_name(result)}"
+    assert set(state) == {*_cluster(), "8000", "8500"}
+    assert _delete_lines(result) == [("pve-host.invalid", "8000"), ("pve2-host.invalid", "8500")]
+    assert not _build_log(tmp_path).exists()
+
+
+def test_reject_before_the_copy_names_one(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PROOF_FAILS_ON"] = "pve"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1 and result.stdout == "", result.stderr
+    assert "FAILED during proof of pve:8000: leftovers" in result.stderr, result.stderr
+    assert "build key present" in result.stderr
+    state = _state(tmp_path)
+    assert set(state) == {*_cluster(), "8000"}
+    assert state["8000"]["description"] == f"image-failed={_image_name(result)}"
+    assert _delete_lines(result) == [("pve-host.invalid", "8000")]
+    # The replica node was not asked for anything, so it need not answer.
+    assert _pve_cmds(tmp_path, "pve2") == []
+
+
+def test_reject_after_a_failed_copy_names_what_there_is(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PVE_RESTORE_FAIL"] = "1"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert "FAILED during copy image" in result.stderr
+    assert _delete_lines(result) == [("pve-host.invalid", "8000")]
+    assert "the copy to pve2 was not finished; a guest 8500" in result.stderr, result.stderr
+    assert _state(tmp_path)["8000"]["description"] == f"image-failed={_image_name(result)}"
+
+
+def test_reject_takes_the_name_back_after_half_an_accept(tmp_path):
+    # The replica has its final name when naming the build node's copy fails.
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PVE_FAIL"] = "pve qm set 8000 --name example-"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1 and result.stdout == "", result.stderr
+    assert "FAILED during accept image" in result.stderr
+    state = _state(tmp_path)
+    for vmid in ("8000", "8500"):
+        assert state[vmid]["name"] == _build_run(result), vmid
+        assert state[vmid]["description"] == f"image-failed={_image_name(result)}", vmid
+
+
+def test_reject_never_touches_a_vmid_that_changed_hands(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    env.update(FAKE_PVE_TAKEOVER=f"image-proof|{json.dumps(OTHER_IMAGE)}", FAKE_PROOF_FAILS_ON="pve")
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert _state(tmp_path)["8000"] == OTHER_IMAGE
+    # No advice to delete another build's image.
+    assert _delete_lines(result) == []
+    assert "could not mark image" in result.stderr
+
+
+@pytest.mark.parametrize("extra", [
+    {"FAKE_PVE_TEMPLATE_RC": "255"},                                      # converted, but reported as failed
+    {"FAKE_PVE_FAIL": "pve qm set 8000 --description image-candidate="},  # converted, not marked yet
+], ids=["reported-failure", "unmarked"])
+def test_reject_marks_a_template_that_still_has_its_build_tags(tmp_path, extra):
+    env, recipe = _proof_env(tmp_path)
+    env.update(extra)
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert "FAILED during save image" in result.stderr
+    assert _state(tmp_path)["8000"]["description"] == f"image-failed={_image_name(result)}"
+    assert _delete_lines(result) == [("pve-host.invalid", "8000")]
+
+
+def test_reject_without_a_template(tmp_path):
+    # Nothing was saved, and the build VM is gone: nothing to name.
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PVE_TEMPLATE_FAIL"] = "1"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert set(_state(tmp_path)) == set(_cluster())
+    assert _delete_lines(result) == []
+    assert "could not mark" not in result.stderr, result.stderr
+
+    # The build VM could not be destroyed either: it keeps the tags by which
+    # --reap finds it.
+    env, recipe = _proof_env(tmp_path / "kept")
+    env.update(FAKE_PVE_TEMPLATE_FAIL="1", FAKE_PVE_FAIL="pve qm destroy 8000")
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert _state(tmp_path / "kept")["8000"]["description"].startswith(f"image-build={_build_run(result)} ")
+
+
+def test_template_changes_hold_the_vmid_lock(tmp_path):
+    env, recipe = _proof_env(tmp_path / "accept")
+    assert _build(env, recipe, "proxmox").returncode == 0
+    env, recipe = _proof_env(tmp_path / "reject")
+    env["FAKE_PROOF_FAILS_ON"] = "pve"
+    assert _build(env, recipe, "proxmox").returncode == 1
+    for sub, sets in (("accept", 5), ("reject", 4)):
+        locks = (tmp_path / sub / "pve.log.locks").read_text().splitlines()
+        assert [c for c in locks if not c.endswith(" held")] == [], sub
+        # Two or three VMs configured; the candidate mark; the final marks.
+        assert len([c for c in locks if c.startswith("set ")]) == sets + (sub == "accept"), locks
+
+
+def _proof_exec(tmp_path: Path, vmid: str) -> list:
+    # One for each copy proven, each in a VM with the lowest free VMID.
+    execs = [w for _, w in _rows(tmp_path) if w[:4] == ["qm", "guest", "exec", vmid]]
+    assert len(execs) == 2, execs
+    return execs[0][execs[0].index("--") + 1:]
+
+
+def test_proof_opens_through_the_agent(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    # The script, whole, as one word no shell on the way reads.
+    shell, flag, command = _proof_exec(tmp_path, "8001")
+    assert (shell, flag) == ("/bin/bash", "-c")
+    script = base64.b64decode(re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", command).group(1)).decode()
+    assert script.startswith(f"#!/usr/bin/env bash\nset -- '{_build_run(result)}' no 'ssh-ed25519 ")
+    assert script.endswith((IMAGE_BUILD / "proof_open_linux.sh").read_text())
+    # Nobody logs in to the copy before it has run.
+    calls = (tmp_path / "calls.log").read_text()
+    cloned = calls.index("qm clone 8000 8001 ")
+    assert calls.index(" /bin/bash -c ", cloned) < calls.index(" builder@", cloned)
+
+
+def test_proof_opens_through_the_agent_on_windows(tmp_path):
+    env, recipe = _proof_env(tmp_path, os_family="windows")
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    *powershell, encoded = _proof_exec(tmp_path, "8001")
+    assert powershell[0] == "powershell.exe" and powershell[-1] == "-EncodedCommand"
+    script = base64.b64decode(encoded).decode("utf-16-le")
+    assert script.startswith("& {\n") and f"-BuildRunId '{_build_run(result)}'" in script
+    # A Windows command line ends at 32767 characters.
+    assert len(encoded) < 30000
+
+
+def test_failed_open_script_fails_the_proof(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PVE_FAIL"] = "pve qm guest exec 8001"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert "FAILED during proof of pve:8000: start VM" in result.stderr
+    assert set(_state(tmp_path)) == {*_cluster(), "8000"}
+
+
+def test_proof_dry_run_touches_nothing(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    result = _build(env, "--dry-run", recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    assert _pve_cmds(tmp_path) == [] and _ssh_calls(tmp_path) == []
+    for printed in ("--description image-candidate=example-lab-linux-", "proof (verify) of pve:8000",
+                    "proof (boot) of pve2:8500", "--description image=example-lab-linux-"):
+        assert printed in result.stderr, printed
+    assert _yaml(result) == "template_locations: {pve: 8000, pve2: 8500}"
+
+
+# --- a proof: the replica node -----------------------------------------------------------
+
+def test_replica_proof_runs_on_the_replica_node(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    rows = _rows(tmp_path)
+    clones = [(n, w) for n, w in rows if w[:2] == ["qm", "clone"]]
+    assert [(n, w[2], w[3]) for n, w in clones] == [
+        ("pve", str(BASE_VMID), "8000"), ("pve", "8000", "8001"), ("pve2", "8500", "8001")]
+    storage = [w[w.index("--storage") + 1] for _, w in clones]
+    assert storage == ["build-store", "build-store", "replica-store"]
+    # From its clone on, everything done to that VM is done on pve2.
+    after = rows[rows.index(clones[2]) + 1:]
+    touched = [(n, w[1]) for n, w in after if w[0] == "qm" and "8001" in w and w[1] != "config"]
+    assert touched == [("pve2", "set"), ("pve2", "start"), ("pve2", "guest"), ("pve2", "guest"), ("pve2", "guest"),
+                       ("pve2", "stop"), ("pve2", "destroy")]
+    assert [n for n, w in after if w[0] == "flock" and "/run/lock/image-build-8001.lock" in w] == ["pve2"] * 3
+    # Its SSH goes through the node it is on.
+    jumps = [re.search(r"-J (\S+) ", c).group(1) for c in _ssh_calls(tmp_path) if " builder@" in c]
+    assert jumps[-1] == "root@pve2-host.invalid" and jumps[0] == "root@pve-host.invalid"
+    assert set(_state(tmp_path)) == {*_cluster(), "8000", "8500"}
+
+
+@pytest.mark.parametrize("node, hung", [("pve", "8001"), ("pve2", "8001")])
+def test_signal_during_a_proof_leaves_no_vm_on_either_node(tmp_path, node, hung):
+    env, recipe = _proof_env(tmp_path)
+    # The address read of the proof VM on `node` hangs.
+    bin_dir = tmp_path / "hang"
+    bin_dir.mkdir()
+    fake = bin_dir / "ssh"
+    host = {v: k for k, v in HOSTS.items()}[node]
+    fake.write_text(f"""#!/bin/sh
+case "$*" in *"root@{host} qm guest cmd {hung} network-get-interfaces"*)
+  : > "{tmp_path}/hung"; PATH=/usr/bin:/bin exec sleep 30 ;;
+esac
+exec "{tmp_path}/bin/ssh" "$@"
+""")
+    fake.chmod(0o755)
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    err = (tmp_path / "stderr.txt").open("w")
+    proc = subprocess.Popen(["bash", str(IMAGE_BUILD / "build_image.sh"), str(recipe), "proxmox"], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+    try:
+        deadline = time.time() + 30
+        while not (tmp_path / "hung").exists():
+            assert proc.poll() is None and time.time() < deadline, "the proof VM never started"
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=30) == 143
+    finally:
+        err.close()
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    copies = {"8000"} if node == "pve" else {"8000", "8500"}
+    state = _state(tmp_path)
+    assert set(state) == {*_cluster(), *copies}, (tmp_path / "stderr.txt").read_text()
+    assert all(state[v]["description"].startswith("image-failed=") for v in copies)
 
 
 # --- sync_template.sh -------------------------------------------------------------

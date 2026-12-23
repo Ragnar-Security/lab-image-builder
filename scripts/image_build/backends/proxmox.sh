@@ -5,6 +5,14 @@
 # the build VM itself into the template and copies that to $PVE_REPLICA_NODE
 # with sync_template.sh.
 #
+# With a proof (PROOF in the recipe), the template is a candidate at first: it
+# keeps the run ID as its name, which backend_resolve_base never picks, and its
+# description is "image-candidate=<image-name>". A proof VM is a full clone of
+# it, in the build block like a build VM, on the node that holds the copy being
+# proven. backend_accept gives both copies the image's name; backend_reject
+# describes each as "image-failed=<image-name>" and leaves the run ID as its
+# name.
+#
 # VMIDs: a build VM is V in 8000-8499 on $PVE_NODE, and its replica is V+500
 # (8500-8999) on $PVE_REPLICA_NODE; V is the lowest value with both halves
 # free. No command here names a VMID >= 9000: the portal's allocator takes the
@@ -15,14 +23,16 @@
 # image-build-expires=<yyyymmddhhmm UTC>" from the clone onwards (qm clone
 # sets it; while the clone is still running the new guest may not carry it
 # yet, being held as `lock: clone`, and a destroy that finds no tag refuses
-# it), and "image=<image-name>" once it is a template. A destroy re-checks the
-# tag on the node, in the same remote command, immediately before `qm stop`
-# and again before `qm destroy`, and never destroys a template. The build
-# checks it the same way before each step that changes the VM, from the clone
-# to the template (configure, start, guest key, shutdown or stop, rename,
-# template): past the build's expiry a reap may destroy the VM, and another
-# build may then own its VMID. Each of these remote commands holds the VMID's
-# lock on the node (_pve_locked), so a build step and a destroy never overlap.
+# it), and "image=<image-name>", or one of the marks above, once it is a
+# template. A destroy re-checks the tag on the node, in the same remote
+# command, immediately before `qm stop` and again before `qm destroy`, and
+# never destroys a template. The build checks it the same way before each step
+# that changes the VM, from the clone to the template (configure, start, guest
+# key, shutdown or stop, rename, template): past the build's expiry a reap may
+# destroy the VM, and another build may then own its VMID. A template's mark is
+# checked the same way before a proof's outcome replaces it. Each of these
+# remote commands holds the VMID's lock on the node (_pve_locked), so a build
+# step and a destroy never overlap.
 #
 # Config: PVE_HOST and PVE_REPLICA_HOST are SSH addresses (root, key auth);
 # PVE_NODE and PVE_REPLICA_NODE are the cluster's node names, as in
@@ -47,6 +57,15 @@ _PVE_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -
 # A node name as templates.yaml takes it; the config check uses the same.
 _PVE_NODE_CHARS='[a-z0-9-]+'
 _PVE_SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/sync_template.sh"
+# The node every command goes to: build (PVE_NODE) or replica. See _pve_use_node.
+_PVE_SIDE=build
+# The VMID of the candidate on the build node, set once a save may make one,
+# and the ID of the run that built it: the candidate's name, and its tag until
+# it is marked.
+_PVE_CANDIDATE=""
+_PVE_CANDIDATE_RUN=""
+# 1 once the candidate's copy to the replica node has begun.
+_PVE_COPY_BEGUN=0
 
 # JSON from pvesh and qm, read locally. Exit 0/1 is the answer for a check,
 # 2 a malformed reply.
@@ -85,11 +104,13 @@ if mode == "free":
             sys.exit(0)
     fail("no free VMID pair: every V in %d-%d has V or V+%d in use" % (lo, hi, off), 1)
 elif mode == "newest":
+    # A template named by a run ID is an image that has not passed its proof.
     node, pattern, limit = args[0], args[1], int(args[2])
     found = [r for r in load()
              if r.get("type") == "qemu" and int(r.get("template") or 0) == 1
              and r.get("node") == node and vmid(r) < limit
-             and fnmatch.fnmatchcase(str(r.get("name", "")), pattern)]
+             and fnmatch.fnmatchcase(str(r.get("name", "")), pattern)
+             and not re.fullmatch(r"ib-[0-9]{12}-[0-9a-f]{16}", str(r.get("name", "")))]
     if not found:
         fail("no template on node %s matches '%s'" % (node, pattern), 1)
 
@@ -172,13 +193,25 @@ _pve_q() {
   fi
 }
 
-# Every Proxmox command runs on the build node as root, each argument quoted.
+# _pve_use_node <build|replica>: the node that pve() and everything built on it
+# work on from now on. The core runs some backend functions in a child, where a
+# change is lost, so each function that needs a side selects it.
+_pve_use_node() { _PVE_SIDE="$1"; }
+
+# HOST, NODE or STORAGE of the selected node, from the config.
+_pve_here() {
+  local key="PVE_$1"
+  [ "$_PVE_SIDE" = build ] || key="PVE_REPLICA_$1"
+  printf '%s' "${!key}"
+}
+
+# Every Proxmox command runs on the selected node as root, each argument quoted.
 pve() {
   local arg line=""
   for arg in "$@"; do
     line+="${line:+ }$(_pve_q "$arg")"
   done
-  ssh -n "${_PVE_SSH_OPTS[@]}" root@"$PVE_HOST" "$line"
+  ssh -n "${_PVE_SSH_OPTS[@]}" root@"$(_pve_here HOST)" "$line"
 }
 
 _pve_now() { date -u +%Y%m%d%H%M; }
@@ -192,7 +225,7 @@ _pve_guard_vmid() {
 
 _pve_resources() { pve pvesh get /cluster/resources --type vm --output-format json; }
 
-_pve_config() { pve pvesh get "/nodes/$PVE_NODE/qemu/$1/config" --output-format json; }
+_pve_config() { pve pvesh get "/nodes/$(_pve_here NODE)/qemu/$1/config" --output-format json; }
 
 # --- read-only helpers, each run through `query` ----------------------------
 
@@ -300,7 +333,7 @@ _pve_locked() {
   local rc=0
   mutate pve flock -o -w "$_PVE_LOCK_WAIT" -E 75 "/run/lock/image-build-$1.lock" sh -c "$2" || rc=$?
   if [ "$rc" -eq 75 ]; then
-    echo "proxmox: another build step or destroy held /run/lock/image-build-$1.lock on $PVE_NODE for ${_PVE_LOCK_WAIT}s; nothing was changed (see \"The VMID lock\" in the runbook)" >&2
+    echo "proxmox: another build step or destroy held /run/lock/image-build-$1.lock on $(_pve_here NODE) for ${_PVE_LOCK_WAIT}s; nothing was changed (see \"The VMID lock\" in the runbook)" >&2
   fi
   return "$rc"
 }
@@ -314,8 +347,16 @@ _pve_locked() {
 # exit $6: qm must report exactly that, /etc/pve/nodes must be readable, and
 # no node may hold the VMID. One that fails $2, is a template, or is not a VM
 # on this node is refused (exit 3). A config that cannot be read for any other
-# reason (the cluster filesystem down, say) fails the script (exit 4).
+# reason (the cluster filesystem down, say) fails the script (exit 4). With $7
+# set to template-ok, a template is not refused for being one.
 _pve_check_script() {
+  local refuse_template='  if printf '\''%s\n'\'' "$c" | grep -qx '\''template: 1'\''; then
+    echo "proxmox: VM $v is a template; '"$4"'" >&2
+    exit 3
+  fi'
+  if [ "${7:-}" = template-ok ]; then
+    refuse_template=""
+  fi
   cat <<EOF
 set -e
 v=$1
@@ -339,10 +380,7 @@ check() {
     echo "proxmox: VM \$v does not exist; $5" >&2
     exit $6
   fi
-  if printf '%s\n' "\$c" | grep -qx 'template: 1'; then
-    echo "proxmox: VM \$v is a template; $4" >&2
-    exit 3
-  fi
+$refuse_template
   w=\$(printf '%s\n' "\$c" | sed -n 's/^description: //p' | tr ' ' '\n')
   if ! { $2; }; then
     echo "proxmox: VM \$v $3; $4" >&2
@@ -379,6 +417,55 @@ _pve_owned_step() {
   script="$(_pve_check_script "$1" "$_PVE_OWNED" "is not tagged image-build=$RUN_ID" \
     "not changed" "not changed" 3)"
   _pve_locked "$1" "$script"$'\n'"$2"
+}
+
+# The condition that a guest is a template.
+_PVE_IS_TEMPLATE='printf "%s\n" "$c" | grep -qx "template: 1"'
+
+# One change to a copy of this build's image: run qm command $4 on VMID $1 only
+# if condition $2 holds on the node ($w and $c as in _pve_check_script), else
+# refuse with $3. Exit 5 if there is no such guest.
+_pve_image_step() {
+  local script
+  script="$(_pve_check_script "$1" "$2" "$3" "not changed" "not changed" 5 template-ok)"
+  _pve_locked "$1" "$script"$'\n'"check"$'\n'"$4"
+}
+
+# Clone template $2 on the selected node as the VM of run $1, configure and
+# start it, and wait for its guest agent. Sets BUILD_VM_ID.
+_pve_start_vm() {
+  local run_id="$1" template="$2" vmid
+  capture vmid query "$_PVE_BLOCK_MIN" _pve_free_vmid
+  _pve_guard_vmid "$vmid" "$_PVE_BLOCK_MAX"
+  # Set before the clone: a clone that fails half-way, leaving a tagged guest,
+  # is still destroyed.
+  BUILD_VM_ID="$vmid"
+  # Tagged by the clone command itself. While the clone runs, the guest may
+  # not carry the description yet (`lock: clone`); a destroy that finds no
+  # tag refuses it (fails closed, so --reap or a hand cleanup is needed).
+  mutate pve qm clone "$template" "$vmid" --name "$run_id" --full 1 --storage "$(_pve_here STORAGE)" \
+    --description "image-build=$RUN_ID image-build-expires=$BUILD_EXPIRES_UTC" >&2
+  _pve_owned_step "$vmid" "check
+qm set \$v --memory $PVE_MEMORY_MB --cores $PVE_CORES --net0 virtio,bridge=$PVE_BUILD_BRIDGE,tag=$PVE_BUILD_VLAN
+check
+qm start \$v" >&2
+  query "" _pve_wait_agent "$vmid" >/dev/null
+}
+
+# How the core reaches this run's VM, once the guest has its key.
+_pve_set_ssh() {
+  if [ "$OS_FAMILY" = windows ]; then
+    BUILD_SSH_USER=Administrator
+  else
+    BUILD_SSH_USER=builder
+  fi
+  capture BUILD_SSH_HOST query build-vm-ip _pve_guest_ip "$BUILD_VM_ID"
+  BUILD_SSH_JUMP="root@$(_pve_here HOST)"
+}
+
+# Copy template $1 to the replica node as VMID $2.
+_pve_copy_to_replica() {
+  mutate bash "$_PVE_SYNC" "$PVE_HOST" "$1" "$PVE_REPLICA_HOST" "$PVE_REPLICA_STORAGE" "$2" </dev/null >&2
 }
 
 # --- contract -------------------------------------------------------------------
@@ -429,7 +516,7 @@ backend_resolve_base() {
 }
 
 backend_start() {
-  local run_id="$1" base="$2" key vmid base_disk base_gb base_written hint
+  local run_id="$1" base="$2" key base_disk base_gb base_written hint
   key="$(cat "$3")"
   # The key reaches three shells (node, guest exec, guest); admit nothing a
   # shell would read.
@@ -455,42 +542,50 @@ backend_start() {
     die "proxmox: DISK_GB is ${DISK_GB}G but base template $base has a $base_written disk. Proxmox images take the base template's disk size: $hint"
   fi
 
-  capture vmid query "$_PVE_BLOCK_MIN" _pve_free_vmid
-  _pve_guard_vmid "$vmid" "$_PVE_BLOCK_MAX"
-  # Set before the clone: a clone that fails half-way, leaving a tagged guest,
-  # is still destroyed.
-  BUILD_VM_ID="$vmid"
-  # Tagged by the clone command itself. While the clone runs, the guest may
-  # not carry the description yet (`lock: clone`); a destroy that finds no
-  # tag refuses it (fails closed, so --reap or a hand cleanup is needed).
-  mutate pve qm clone "$base" "$vmid" --name "$run_id" --full 1 --storage "$PVE_STORAGE" \
-    --description "image-build=$RUN_ID image-build-expires=$BUILD_EXPIRES_UTC" >&2
-  _pve_owned_step "$vmid" "check
-qm set \$v --memory $PVE_MEMORY_MB --cores $PVE_CORES --net0 virtio,bridge=$PVE_BUILD_BRIDGE,tag=$PVE_BUILD_VLAN
-check
-qm start \$v" >&2
-  query "" _pve_wait_agent "$vmid" >/dev/null
+  _pve_start_vm "$run_id" "$base"
 
   if [ "$OS_FAMILY" = windows ]; then
-    _pve_guest_exec "$vmid" powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+    _pve_guest_exec "$BUILD_VM_ID" powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
       -EncodedCommand "$(_pve_windows_key_script "$key" | _pve_py encps)"
-    BUILD_SSH_USER=Administrator
   else
-    _pve_guest_exec "$vmid" /bin/sh -c "mkdir -p /home/builder/.ssh \
+    _pve_guest_exec "$BUILD_VM_ID" /bin/sh -c "mkdir -p /home/builder/.ssh \
 && printf '%s\n' '$key' >> /home/builder/.ssh/authorized_keys \
 && chown -R builder: /home/builder/.ssh && chmod 700 /home/builder/.ssh \
 && chmod 600 /home/builder/.ssh/authorized_keys"
-    BUILD_SSH_USER=builder
   fi
+  _pve_set_ssh
+}
 
-  capture BUILD_SSH_HOST query build-vm-ip _pve_guest_ip "$vmid"
-  BUILD_SSH_JUMP="root@$PVE_HOST"
+# <image_ref> is <node>:<vmid>. The open script goes in through the guest
+# agent, as root or SYSTEM: a sealed image lets nobody log in.
+backend_prove_start() {
+  local run_id="$1" node="${2%%:*}" template="${2##*:}" script
+  case "$node" in
+    "$PVE_NODE") _pve_use_node build ;;
+    "$PVE_REPLICA_NODE") _pve_use_node replica ;;
+    *) die "proxmox: image '$2' is on neither $PVE_NODE nor $PVE_REPLICA_NODE" ;;
+  esac
+  _pve_guard_vmid "$template" "$_PVE_LEFTOVER_MAX"
+  _pve_start_vm "$run_id" "$template"
+  if [ "$OS_FAMILY" = windows ]; then
+    _pve_guest_exec "$BUILD_VM_ID" powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+      -EncodedCommand "$(_pve_py encps <"$4")"
+  else
+    # In base64: a script of many lines and quotes crosses three shells.
+    script="$(base64 <"$4" | tr -d '\n')"
+    _pve_guest_exec "$BUILD_VM_ID" /bin/bash -c "bash -c \"\$(echo $script | base64 -d)\""
+  fi
+  _pve_set_ssh
 }
 
 backend_save() {
   local name="$1" vmid="$BUILD_VM_ID" replica rc=0 saved
   _pve_guard_vmid "$vmid" "$_PVE_BLOCK_MAX"
   replica=$((vmid + _PVE_REPLICA_OFFSET))
+  if [ "$CANDIDATE" = 1 ]; then
+    _PVE_CANDIDATE="$vmid"
+    _PVE_CANDIDATE_RUN="$RUN_ID"
+  fi
 
   # Three remote commands, not one: a node goes on with a command whose SSH
   # session was cut, and an interrupted build must not become a template.
@@ -502,8 +597,10 @@ if ! qm shutdown $v --timeout 300; then
 fi' >&2
   # The build tag stays until the VM is a template, so a VM whose save fails
   # before that is still destroyed (by the core) or reaped.
-  _pve_owned_step "$vmid" "check
+  if [ "$CANDIDATE" != 1 ]; then
+    _pve_owned_step "$vmid" "check
 qm set \$v --name $(_pve_q "$name")" >&2
+  fi
   _pve_owned_step "$vmid" 'check
 qm template $v' >&2 || rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -518,6 +615,13 @@ qm template $v' >&2 || rc=$?
   fi
   # The build VM is the template now: the core must not destroy it.
   BUILD_VM_ID=""
+  if [ "$CANDIDATE" = 1 ]; then
+    _pve_set_owned
+    _pve_image_step "$vmid" "$_PVE_OWNED && $_PVE_IS_TEMPLATE" "is not the template this build made" \
+      "qm set \$v --description image-candidate=$name" >&2
+    IMAGE_ID="$PVE_NODE:$vmid"
+    return 0
+  fi
   # Before the copy, so the replica carries the same description.
   rc=0
   mutate pve qm set "$vmid" --description "image=$name" >&2 || rc=$?
@@ -526,14 +630,77 @@ qm template $v' >&2 || rc=$?
   fi
 
   rc=0
-  mutate bash "$_PVE_SYNC" "$PVE_HOST" "$vmid" "$PVE_REPLICA_HOST" "$PVE_REPLICA_STORAGE" \
-    "$replica" </dev/null >&2 || rc=$?
+  _pve_copy_to_replica "$vmid" "$replica" || rc=$?
   if [ "$rc" -ne 0 ]; then
     die "proxmox: copying template $vmid to $PVE_REPLICA_NODE as VMID $replica failed (exit $rc); template $vmid on $PVE_NODE is not logged: re-run scripts/sync_template.sh $PVE_HOST $vmid $PVE_REPLICA_HOST $PVE_REPLICA_STORAGE $replica, or delete it"
   fi
   IMAGE_ID="$PVE_NODE:$vmid,$PVE_REPLICA_NODE:$replica"
 }
 
+# The copy carries the candidate's name and mark.
+backend_replicate() {
+  local replica=$((_PVE_CANDIDATE + _PVE_REPLICA_OFFSET)) rc=0
+  _pve_use_node build
+  _PVE_COPY_BEGUN=1
+  _pve_copy_to_replica "$_PVE_CANDIDATE" "$replica" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    die "proxmox: copying template $_PVE_CANDIDATE to $PVE_REPLICA_NODE as VMID $replica failed (exit $rc)"
+  fi
+  REPLICA_REF="$PVE_REPLICA_NODE:$replica"
+}
+
+# The build node last: its names are what backend_resolve_base reads, so a
+# build that stops in between has published nothing.
+backend_accept() {
+  local name="$1" replica=$((_PVE_CANDIDATE + _PVE_REPLICA_OFFSET)) marked change
+  marked='printf "%s\n" "$w" | grep -qxF image-candidate='"$name"
+  change="qm set \$v --name $name --description image=$name"
+  _pve_use_node replica
+  _pve_image_step "$replica" "$marked" "is not the candidate for $name" "$change" >&2
+  _pve_use_node build
+  _pve_image_step "$_PVE_CANDIDATE" "$marked" "is not the candidate for $name" "$change" >&2
+  IMAGE_ID="$PVE_NODE:$_PVE_CANDIDATE,$PVE_REPLICA_NODE:$replica"
+}
+
+# Mark each copy there is, on the build node first. A copy that is not this
+# build's is left alone, and so is a build VM that is no template: it keeps
+# the tags by which --reap finds it. A copy that already has the image's name,
+# from an accept that got half-way, loses it again.
+backend_reject() {
+  local name="$1" step="$2" sides=(build) side vmid rc failed=0 ours
+  if [ -z "$_PVE_CANDIDATE" ]; then
+    return 0
+  fi
+  if [ "$_PVE_COPY_BEGUN" = 1 ]; then
+    sides+=(replica)
+  fi
+  ours='{ printf "%s\n" "$w" | grep -qxF -e image-candidate='"$name"' -e image='"$name"'; } || { printf "%s\n" "$w" | grep -qxF image-build='"$_PVE_CANDIDATE_RUN && $_PVE_IS_TEMPLATE; }"
+  for side in "${sides[@]}"; do
+    _pve_use_node "$side"
+    vmid="$_PVE_CANDIDATE"
+    if [ "$side" = replica ]; then
+      vmid=$((vmid + _PVE_REPLICA_OFFSET))
+    fi
+    rc=0
+    _pve_image_step "$vmid" "$ours" "is not a copy of $name" \
+      "qm set \$v --name $_PVE_CANDIDATE_RUN --description image-failed=$name" >&2 || rc=$?
+    case "$rc" in
+      0)
+        echo "proxmox: $name failed during $step. Its template $vmid on $(_pve_here NODE) is kept; to delete it:" >&2
+        echo "  ssh root@$(_pve_here HOST) qm destroy $vmid --purge" >&2 ;;
+      5)
+        if [ "$side" = replica ]; then
+          echo "proxmox: the copy to $PVE_REPLICA_NODE was not finished; a guest $vmid that appears there later is what is left of it" >&2
+        fi ;;
+      *)
+        echo "proxmox: could not mark VM $vmid on $(_pve_here NODE) as failed (exit $rc); check whose it is before you delete it" >&2
+        failed=1 ;;
+    esac
+  done
+  return "$failed"
+}
+
+# On the node backend_start or backend_prove_start left selected.
 backend_destroy() {
   local vmid="$BUILD_VM_ID"
   if [ -z "$vmid" ]; then
@@ -543,6 +710,7 @@ backend_destroy() {
   _pve_set_owned
   _pve_locked "$vmid" "$(_pve_destroy_script "$vmid" "$_PVE_OWNED" "is not tagged image-build=$RUN_ID")" >&2
   BUILD_VM_ID=""
+  _pve_use_node build
 }
 
 backend_leftovers() {

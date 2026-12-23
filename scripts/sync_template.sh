@@ -28,11 +28,12 @@
 # partner VMID.
 #
 # Backup files: each run dumps into a directory of its own on both nodes,
-# /var/lib/vz/dump/sync-template-<vmid>-<random>, and uses and removes nothing
-# else. Run by hand (stdin is a terminal), it offers a backup left by an
-# earlier run, which it never deletes; if it fails, its own backup stays for
-# the next run to offer. Run by a program (stdin is not a terminal), it never
-# asks and never reuses a backup, and it removes its own on every exit.
+# /var/lib/vz/dump/sync-template-<vmid>-<random>, which no other run looks
+# into, and removes nothing else. Run by hand (stdin is a terminal), it offers
+# a backup it finds in /var/lib/vz/dump itself, which it never deletes; if it
+# fails, it moves its own complete backup there on its way out, for the next
+# run to offer. Run by a program (stdin is not a terminal), it never asks and
+# never reuses a backup, and it removes its own on every exit.
 #
 
 set -euo pipefail
@@ -116,14 +117,41 @@ remove_run_dirs() {
     RUN_DIR_NODES=()
 }
 
-if [ "$AUTOMATED" = 1 ]; then
-    # Nobody will be asked about a leftover backup, so none may be left. The
-    # reader of the output may be gone too: a failed echo must not stop this.
-    trap 'rc=$?; trap "" HUP INT TERM PIPE; trap - EXIT; set +e; remove_run_dirs; exit "$rc"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-fi
+# Offer this run's complete backups to the next run by hand: move them into
+# the dump directory, and remove the rest. An archive has its final name only
+# once it is complete (vzdump writes under another name, and so does the
+# transfer below), and gets there only from a run that is over.
+hand_over_run_dirs() {
+    local node
+    for node in ${RUN_DIR_NODES[@]+"${RUN_DIR_NODES[@]}"}; do
+        if ssh "${SSH_OPTS[@]}" "root@${node}" "if ls -t ${RUN_DIR}/${DUMP_PATTERN} >/dev/null 2>&1; then mv -n ${RUN_DIR}/${DUMP_PATTERN} ${DUMP_DIR}/ || exit 1; fi; rm -rf '${RUN_DIR}'"; then
+            echo "  → A complete backup on ${node}, if any, is now in ${DUMP_DIR}; the next run offers it"
+        else
+            echo "  ⚠ Could not clear ${RUN_DIR} on ${node}; delete it by hand"
+        fi
+    done
+    RUN_DIR_NODES=()
+}
+
+# On every exit. A program will not be asked about a leftover backup, so its
+# run may leave none. The reader of the output may be gone too: a failed echo
+# must not stop this. After a run that succeeded, nothing is left to do.
+clean_up() {
+    local rc=$?
+    trap '' HUP INT TERM PIPE
+    trap - EXIT
+    set +e
+    if [ "$AUTOMATED" = 1 ]; then
+        remove_run_dirs
+    else
+        hand_over_run_dirs
+    fi
+    exit "$rc"
+}
+trap clean_up EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- Step 0: Verify SSH connectivity ---
 echo "[Step 0/8] Verifying SSH connectivity..."
@@ -197,10 +225,10 @@ fi
 echo ""
 echo "[Step 3/8] Checking for existing backup files..."
 
-# The newest backup of this VMID on node $1, in the dump directory or in the
-# directory of an earlier run that did not finish.
+# The newest backup of this VMID in node $1's dump directory. Other runs'
+# directories are not searched: such a run may still be using its backup.
 leftover_backup() {
-    ssh "${SSH_OPTS[@]}" "root@$1" "ls -t ${DUMP_DIR}/${DUMP_PATTERN} ${DUMP_DIR}/sync-template-*/${DUMP_PATTERN} 2>/dev/null | head -1" || true
+    ssh "${SSH_OPTS[@]}" "root@$1" "ls -t ${DUMP_DIR}/${DUMP_PATTERN} 2>/dev/null | head -1" || true
 }
 
 # Check if a backup already exists on the target node (from a previous interrupted run)
@@ -288,7 +316,8 @@ if [ "${SKIP_TRANSFER:-}" != "true" ]; then
     echo "  → This may take a while depending on file size and network speed..."
     make_run_dir "$TARGET_NODE"
     RESTORE_FILE="${RUN_DIR}/${BACKUP_BASENAME}"
-    ssh "${SSH_OPTS[@]}" "root@${SOURCE_NODE}" "scp ${SSH_OPTS[*]} '${BACKUP_FILE}' 'root@${TARGET_NODE}:${RESTORE_FILE}'"
+    ssh "${SSH_OPTS[@]}" "root@${SOURCE_NODE}" "scp ${SSH_OPTS[*]} '${BACKUP_FILE}' 'root@${TARGET_NODE}:${RESTORE_FILE}.part'"
+    ssh "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "mv '${RESTORE_FILE}.part' '${RESTORE_FILE}'"
     echo "  ✓ Transfer complete"
 else
     echo ""

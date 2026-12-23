@@ -39,7 +39,7 @@ PVE_CONFIG = (
 BASE_VMID = 8100
 EXPIRED = "image-build=ib-202601010000-abcd image-build-expires=202601010400"
 UNEXPIRED = "image-build=ib-209912310000-abcd image-build-expires=209912312359"
-NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls", "du", "rm", "mkdir", "flock")
+NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls", "du", "rm", "mkdir", "mv", "flock")
 
 # One program, three roles by the name it runs as:
 #   ssh   root@<host in FAKE_PVE_HOSTS> runs the command line in sh, as a node
@@ -54,6 +54,7 @@ NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls",
 # FAKE_PVE_TAKEOVER="<when>|<guest JSON>": VMID 8000 changes hands (a guest of
 # null: it is destroyed) when a command for the build VM contains <when>, or
 # once `qm <when>` that made or changed 8000 is done.
+# FAKE_PVE_SCP=fail|hang: the transfer stops with only part of the file there.
 FAKE_PVE = r'''#!/usr/bin/env python3
 import fnmatch, json, os, shlex, shutil, subprocess, sys
 
@@ -188,6 +189,12 @@ if prog == "ls":
     done(0 if shown else 2)
 elif prog == "du":
     print("1.0G\t" + w[-1])
+elif prog == "mv":
+    # mv [-n] <file or pattern> <file or directory/>
+    source, dest = w[-2:]
+    for i, d in enumerate(dumps):
+        if fnmatch.fnmatch(d, source):
+            dumps[i] = dest + os.path.basename(d) if dest.endswith("/") else dest
 elif prog == "rm":
     dumps[:] = [d for d in dumps if not any(d == p or d.startswith(p + "/") for p in w[2:])]
 elif prog in ("pvesm", "mkdir"):
@@ -220,6 +227,13 @@ elif prog == "vzdump":
 elif prog == "scp":
     dest_host, _, dest_path = w[-1].partition(":")
     state["dumps"].setdefault(nodes[dest_host.split("@")[1]], []).append(dest_path)
+    if os.environ.get("FAKE_PVE_SCP") == "fail":
+        refuse("scp: lost connection")
+    if os.environ.get("FAKE_PVE_SCP") == "hang":
+        with open(path, "w") as f:
+            json.dump(state, f)
+        open(os.environ["PVE_LOG"] + ".hung", "w").close()
+        os.execv("/bin/sleep", ["sleep", "30"])
 elif prog == "qmrestore":
     if w[1] not in dumps:
         refuse("qmrestore: no dump " + w[1])
@@ -1077,9 +1091,9 @@ def test_sync_template_fixed_target_vmid(tmp_path):
     assert not any(c.startswith(("vzdump", "qmrestore")) for c in _pve_cmds(tmp_path / "used"))
 
 
-# A dump of 8002 that another run left behind, in the shared dump directory
-# (where every run before this script had its own directories put it) or in
-# that run's own.
+# A dump of 8002 that another run left behind: in the shared dump directory,
+# where a run by hand that failed puts it, or in that run's own, where only a
+# killed run leaves one.
 LEFTOVERS = ("/var/lib/vz/dump/vzdump-qemu-8002-2026_01_01-00_00_00.vma.zst",
              "/var/lib/vz/dump/sync-template-8002-0123456789abcdef/vzdump-qemu-8002-2026_01_01-00_00_00.vma.zst")
 
@@ -1151,16 +1165,61 @@ def _sync_by_hand(env: dict, answers: str):
         os.close(master)
 
 
-@pytest.mark.parametrize("leftover", LEFTOVERS, ids=["shared-dir", "run-dir"])
 @pytest.mark.parametrize("node", ["pve", "pve2"], ids=["source", "target"])
-def test_sync_template_by_hand_reuses_a_backup_and_keeps_it(tmp_path, node, leftover):
-    left = {node: [leftover]}
+def test_sync_template_by_hand_reuses_a_backup_and_keeps_it(tmp_path, node):
+    left = {node: [LEFTOVERS[0]]}
     result = _sync_by_hand(_sync_env(tmp_path, left), "y\n")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Sync Complete!" in result.stdout
     assert not any(c.startswith("vzdump") for c in _pve_cmds(tmp_path))
     assert _state(tmp_path)["8502"]["template"] == 1
     assert _dumps(tmp_path) == left
+
+
+@pytest.mark.parametrize("hang", ["FAKE_PVE_SCP", "FAKE_PVE_RESTORE_HANG"], ids=["transfer", "restore"])
+def test_sync_template_by_hand_never_offers_a_running_copys_backup(tmp_path, hang):
+    # An automated copy of the same template is under way: its backup on the
+    # target node is still growing, or is complete and about to be removed.
+    env = _sync_env(tmp_path, {})
+    proc = subprocess.Popen(["bash", str(SYNC), *SYNC_ARGS, "8501"], env=dict(env, **{hang: "hang"}),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        deadline = time.time() + 30
+        while not (tmp_path / "pve.log.hung").exists():
+            assert proc.poll() is None and time.time() < deadline, "the copy never got there"
+            time.sleep(0.05)
+        running = _dumps(tmp_path)
+        assert len(running["pve2"]) == 1, running
+        # Any backup it offered would be accepted.
+        result = _sync_by_hand(env, "y\n")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Found existing backup" not in result.stdout, result.stdout
+        assert sum(c.startswith("vzdump") for c in _pve_cmds(tmp_path)) == 2
+        assert _dumps(tmp_path) == running
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
+def test_sync_template_by_hand_leaves_only_complete_backups_to_the_next_run(tmp_path):
+    shared = "/var/lib/vz/dump/vzdump-qemu-8002-2026_11_08-00_00_00.vma.zst"
+    # The transfer is cut: the source's backup is complete, the target's not.
+    env = _sync_env(tmp_path / "transfer", {})
+    result = _sync_by_hand(dict(env, FAKE_PVE_SCP="fail"), "")
+    assert result.returncode != 0
+    assert _dumps(tmp_path / "transfer") == {"pve": [shared]}
+
+    # The restore fails: both are complete, and the next run uses one.
+    env = _sync_env(tmp_path / "restore", {})
+    result = _sync_by_hand(dict(env, FAKE_PVE_RESTORE_FAIL="1"), "")
+    assert result.returncode != 0
+    assert _dumps(tmp_path / "restore") == {"pve": [shared], "pve2": [shared]}
+    result = _sync_by_hand(env, "y\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sum(c.startswith("vzdump") for c in _pve_cmds(tmp_path / "restore")) == 1
+    assert _state(tmp_path / "restore")["8502"]["template"] == 1
 
 
 def test_sync_template_by_hand_declined_backups_are_kept(tmp_path):

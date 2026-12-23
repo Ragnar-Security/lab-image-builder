@@ -117,6 +117,18 @@ template to the replica node. This is a copy of the same script in
 Ragnar-Lab-Playground, which keeps its own for operators who sync templates by
 hand. A change to one must be made to the other.
 
+Each run dumps the template into a directory of its own on both nodes,
+`/var/lib/vz/dump/sync-template-<vmid>-<random>`, and removes only that.
+
+- **Run by a program** (stdin is not a terminal, as in a build), it never asks
+  and never uses a backup that is already there, and it removes its own
+  directory on every exit. A `kill -9` or a lost node can still leave one:
+  delete it by hand.
+- **Run by hand**, it offers a backup of the same VMID left by an earlier run,
+  first on the target node, then on the source node. A backup it did not make
+  is kept; delete it when you no longer need it. If the run fails, its own
+  backup stays, and the next run offers it.
+
 ## Tests
 
 The tests run every backend against fake CLIs; they reach no host or cloud.

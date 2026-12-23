@@ -2,8 +2,9 @@
 # Open a copy of a saved image for its proof, after reporting what the image
 # should not have carried.
 #
-# Usage: proof_open_linux.sh <build_run_id> <yes|no> <proof_pubkey>
-#        (the run ID is the comment of the build's own key; yes|no is keep_ssh)
+# Usage: proof_open_linux.sh <build_key> <yes|no> <proof_pubkey>
+#        (build_key: the base64 field of the build's own public key; yes|no is
+#        keep_ssh; proof_pubkey: a whole authorized_keys line)
 #
 # Runs as root in the copy, started by the platform (a guest agent, first-boot
 # user data), before anyone can log in. The findings are complete before the
@@ -19,15 +20,15 @@
 # Every path is prefixed with ${SEAL_ROOT:-} so tests can run against a temp tree.
 set -euo pipefail
 
-build_run_id="${1:-}"
+build_key="${1:-}"
 keep_ssh="${2:-}"
 pubkey="${3:-}"
 case "$keep_ssh" in
   yes|no) ;;
   *) echo "proof_open_linux.sh: keep_ssh must be 'yes' or 'no' (got '${keep_ssh}')" >&2; exit 2 ;;
 esac
-if [ -z "$build_run_id" ] || [ -z "$pubkey" ]; then
-  echo "proof_open_linux.sh: the build's run ID and the proof's public key are required" >&2
+if [ -z "$build_key" ] || [ -z "$pubkey" ]; then
+  echo "proof_open_linux.sh: the build's key and the proof's public key are required" >&2
   exit 2
 fi
 
@@ -51,7 +52,7 @@ if [ -e "$R/tmp/image-build" ]; then
   findings+=("build payload present")
 fi
 for keys in "$R"/root/.ssh/authorized_keys "$R"/home/*/.ssh/authorized_keys; do
-  if [ -f "$keys" ] && grep -qF -- "$build_run_id" "$keys"; then
+  if [ -f "$keys" ] && grep -qF -- "$build_key" "$keys"; then
     findings+=("build key present")
     break
   fi

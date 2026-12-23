@@ -12,7 +12,7 @@ import pytest
 from tests.test_image_build import IMAGE_BUILD, LOG_CALL, _calls, _seal_env, _tool
 
 PROOF_OPEN = IMAGE_BUILD / "proof_open_linux.sh"
-BUILD_RUN = "ib-202612010000-0123456789abcdef"
+BUILD_KEY = "AAAAC3BUILD+key/0="
 PROOF_KEY = "ssh-ed25519 AAAAC3PROOF ib-202612010100-fedcba9876543210"
 
 # systemctl on the copy: a unit named in FAKE_ACTIVE or FAKE_ENABLED is on.
@@ -43,7 +43,7 @@ def _image(tmp_path: Path, family: str = "debian") -> dict:
 
 
 def _open(env: dict, keep_ssh: str = "no"):
-    return subprocess.run(["bash", str(PROOF_OPEN), BUILD_RUN, keep_ssh, PROOF_KEY], env=env,
+    return subprocess.run(["bash", str(PROOF_OPEN), BUILD_KEY, keep_ssh, PROOF_KEY], env=env,
                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
 
 
@@ -88,11 +88,11 @@ def _leave_values(root: Path, env: dict) -> None:
     (root / "etc/lab-playground/deployment.json").write_text("{}")
 
 
-def _leave_key(home: str):
+def _leave_key(home: str, comment: str = " ib-202612010000-0123456789abcdef"):
     def leave(root: Path, env: dict) -> None:
         (root / home / ".ssh").mkdir(parents=True, exist_ok=True)
         # No newline at the end: the proof's key must still get its own line.
-        (root / home / ".ssh/authorized_keys").write_text(f"ssh-ed25519 AAAAC3BUILD {BUILD_RUN}")
+        (root / home / ".ssh/authorized_keys").write_text(f"ssh-ed25519 {BUILD_KEY}{comment}")
     return leave
 
 
@@ -107,11 +107,13 @@ def _leave_ssh(state: str, unit: str):
     (_leave_key("root"), "build key present"),
     (_leave_key("home/other"), "build key present"),
     (_leave_key("home/builder"), "build key present"),
+    (_leave_key("root", ""), "build key present"),
+    (_leave_key("root", " me@laptop"), "build key present"),
     (_leave_values, "deployment values present"),
     (_leave_ssh("FAKE_ACTIVE", "ssh.service"), "ssh is on"),
     (_leave_ssh("FAKE_ENABLED", "ssh.service"), "ssh is on"),
     (_leave_ssh("FAKE_ENABLED", "ssh.socket"), "ssh is on"),
-], ids=["payload", "root-key", "home-key", "builder-key", "values", "active", "enabled", "socket"])
+], ids=["payload", "root-key", "home-key", "builder-key", "no-comment", "other-comment", "values", "active", "enabled", "socket"])
 def test_each_leftover_is_named(tmp_path, leave, finding):
     env = _image(tmp_path)
     leave(Path(env["SEAL_ROOT"]), env)
@@ -121,11 +123,12 @@ def test_each_leftover_is_named(tmp_path, leave, finding):
     _assert_ssh_opened(tmp_path, env)
 
 
-def test_another_runs_key_is_not_the_build_key(tmp_path):
+def test_another_key_is_not_the_build_key(tmp_path):
     env = _image(tmp_path)
     keys = Path(env["SEAL_ROOT"]) / "home/other/.ssh/authorized_keys"
     keys.parent.mkdir()
-    keys.write_text("ssh-ed25519 AAAAC3LAB student@lab\n")
+    # Base64 is case-sensitive.
+    keys.write_text(f"ssh-ed25519 AAAAC3LAB student@lab\nssh-ed25519 {BUILD_KEY.swapcase()} other@lab\n")
     assert _open(env).returncode == 0
     assert _result(env) == "ok\n"
 
@@ -184,7 +187,7 @@ def test_failure_to_start_ssh_is_a_failure(tmp_path):
 
 def test_bad_arguments_change_nothing(tmp_path):
     env = _image(tmp_path)
-    for args in ((), (BUILD_RUN, "maybe", PROOF_KEY), ("", "no", PROOF_KEY), (BUILD_RUN, "no", "")):
+    for args in ((), (BUILD_KEY, "maybe", PROOF_KEY), ("", "no", PROOF_KEY), (BUILD_KEY, "no", "")):
         result = subprocess.run(["bash", str(PROOF_OPEN), *args], env=env, capture_output=True, text=True,
                                 timeout=60, stdin=subprocess.DEVNULL)
         assert result.returncode == 2, (args, result.stderr)

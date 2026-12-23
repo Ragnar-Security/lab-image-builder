@@ -1375,7 +1375,7 @@ def test_proof_opens_through_the_agent(tmp_path):
     shell, flag, command = _proof_exec(tmp_path, "8001")
     assert (shell, flag) == ("/bin/bash", "-c")
     script = base64.b64decode(re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", command).group(1)).decode()
-    assert script.startswith(f"#!/usr/bin/env bash\nset -- '{_build_run(result)}' no 'ssh-ed25519 ")
+    assert script.startswith("#!/usr/bin/env bash\nset -- 'AAAAC3FAKEPUBLIC' no 'ssh-ed25519 ")
     assert script.endswith((IMAGE_BUILD / "proof_open_linux.sh").read_text())
     # Nobody logs in to the copy before it has run.
     calls = (tmp_path / "calls.log").read_text()
@@ -1390,7 +1390,7 @@ def test_proof_opens_through_the_agent_on_windows(tmp_path):
     *powershell, encoded = _proof_exec(tmp_path, "8001")
     assert powershell[0] == "powershell.exe" and powershell[-1] == "-EncodedCommand"
     script = base64.b64decode(encoded).decode("utf-16-le")
-    assert script.startswith("& {\n") and f"-BuildRunId '{_build_run(result)}'" in script
+    assert script.startswith("& {\n") and "-BuildKey 'AAAAC3FAKEPUBLIC'" in script
     # A Windows command line ends at 32767 characters.
     assert len(encoded) < 30000
 

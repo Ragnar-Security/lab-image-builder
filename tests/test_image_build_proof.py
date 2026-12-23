@@ -151,11 +151,12 @@ def test_replica_gets_a_boot_proof(tmp_path):
 def test_proof_vm_has_its_own_run_id_and_key(tmp_path):
     env, recipe = _proof_env(tmp_path)
     env["FAKE_REPLICA"] = "1"
-    # A key pair that shows whose it is.
+    # A key pair that shows whose it is. The key itself does not hold the run
+    # ID: looking for that would not find a key without its comment.
     _tool(tmp_path / "bin", "ssh-keygen", LOG_CALL + (
         'while [ $# -gt 0 ]; do case "$1" in -f) f="$2" ;; -C) c="$2" ;; esac; shift; done\n'
         '[ ! -e "$f" ] || { echo "$f exists" >&2; exit 1; }\n'
-        'echo private > "$f"; echo "ssh-ed25519 AAAA$c $c" > "$f.pub"\n'))
+        'echo private > "$f"; echo "ssh-ed25519 AAAA$(echo "$c" | rev) $c" > "$f.pub"\n'))
     result = _build(env, recipe, "fake")
     assert result.returncode == 0, result.stderr
     (build_run, *_), = _backend_calls(tmp_path, "start")
@@ -168,14 +169,15 @@ def test_proof_vm_has_its_own_run_id_and_key(tmp_path):
                          _calls(tmp_path), re.M)
         assert f"fake-cloud destroy vm-{run}\n" in _calls(tmp_path)
         key = Path(f"{env['CALL_LOG']}.pub.{run}").read_text().strip()
-        assert key == f"ssh-ed25519 AAAA{run} {run}"
+        assert key == f"ssh-ed25519 AAAA{run[::-1]} {run}"
 
         # The open script comes with its arguments: it runs as it is, looks
-        # for the build's key and lets this proof's key in.
+        # for the build's key, whatever its comment, and lets this proof's
+        # key in.
         image = _image(tmp_path / run)
         stray = Path(image["SEAL_ROOT"]) / "root/.ssh/authorized_keys"
         stray.parent.mkdir()
-        stray.write_text(f"ssh-ed25519 AAAA{build_run} {build_run}\n")
+        stray.write_text(f"ssh-ed25519 AAAA{build_run[::-1]}\n")
         subprocess.run(["bash", f"{env['CALL_LOG']}.open.{run}"], env=image, check=True, timeout=60)
         assert _result(image) == "failed\nbuild key present\n"
         assert _keys(image) == key + "\n"
@@ -198,13 +200,12 @@ def test_windows_proof(tmp_path, keep_ssh, switch):
     assert result.returncode == 0, result.stderr
     assert _after_save(_steps(tmp_path)) == [
         "save", "destroy", "prove_start", "upload", "verify", "destroy", "replicate", "accept"]
-    (build_run, *_), = _backend_calls(tmp_path, "start")
     (run, *_), = _backend_calls(tmp_path, "prove_start")
     script = (IMAGE_BUILD / "proof_open_windows.ps1").read_text()
     key = Path(f"{env['CALL_LOG']}.pub.{run}").read_text().strip()
     # The form tests/test_image_build_powershell.py runs it in.
     assert Path(f"{env['CALL_LOG']}.open.{run}").read_text() == (
-        f"& {{\n{script}}} -BuildRunId '{build_run}'{switch} -PublicKey '{key}'\n")
+        f"& {{\n{script}}} -BuildKey 'AAAAC3FAKEPUBLIC'{switch} -PublicKey '{key}'\n")
     remote = "\n".join(_remote_commands(_calls(tmp_path)))
     assert "C:\\ProgramData\\image-proof\\result.txt" in remote
     assert "C:\\ProgramData\\ssh\\ssh_host_*_key.pub" in remote

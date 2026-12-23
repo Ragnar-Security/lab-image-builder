@@ -1573,7 +1573,7 @@ def test_seal_windows_removes_values_always_and_checks_only_with_lab_values():
 # and sshd played by functions.
 
 PROOF_OPEN = IMAGE_BUILD / "proof_open_windows.ps1"
-PROOF_BUILD_RUN = "ib-202612010000-0123456789abcdef"
+PROOF_BUILD_KEY = "AAAAC3BUILD+key/0="
 PROOF_KEY = "ssh-ed25519 AAAAC3PROOF ib-202612010100-fedcba9876543210"
 PROOF_SSHD = r"""
 $global:sshd = [pscustomobject]@{ Status = '__STATUS__'; StartType = '__START__' }
@@ -1603,7 +1603,7 @@ def _proof_open(tmp_path: Path, leave=None, status="Stopped", start="Disabled", 
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n" + ACL_DUMP + sshd +
         # As build_image.sh wraps it: the script reaches the guest as text.
-        f"& {{\n{PROOF_OPEN.read_text()}}} -BuildRunId '{PROOF_BUILD_RUN}' {args} -PublicKey '{PROOF_KEY}' -Root '{root}' -AdminSid '{me}'\n"
+        f"& {{\n{PROOF_OPEN.read_text()}}} -BuildKey '{PROOF_BUILD_KEY}' {args} -PublicKey '{PROOF_KEY}' -Root '{root}' -AdminSid '{me}'\n"
         f"foreach ($p in '{keys}', '{found.parent}', '{found}') {{ \"path: $(Split-Path -Leaf $p)\"; Show-Acl $p }}\n"
         f"'result: ' + ((Get-Content -LiteralPath '{found}') -join '|')\n"
         f"'keys: ' + ((Get-Content -LiteralPath '{keys}') -join '|')\n", encoding="utf-8")
@@ -1643,17 +1643,28 @@ def test_proof_open_clean_image_reports_ok_and_opens_ssh(tmp_path):
         f"ace: AccessAllowed {ran.me} 0x1f01ff Inherited"], ran.out
 
 
+# What a user's authorized_keys may hold after "ssh-ed25519".
+USER_KEYS = {
+    "user-key": f"{PROOF_BUILD_KEY} ib-202612010000-0123456789abcdef",
+    "no-comment": PROOF_BUILD_KEY,
+    "other-comment": f"{PROOF_BUILD_KEY} me@laptop",
+    # Not the same key: base64 is case-sensitive.
+    "other-key": f"{PROOF_BUILD_KEY.swapcase()} student@lab",
+}
+
+
 def _windows_leftover(name: str):
-    key = f"ssh-ed25519 AAAAC3BUILD {PROOF_BUILD_RUN}\n"
+    key = f"ssh-ed25519 {PROOF_BUILD_KEY} ib-202612010000-0123456789abcdef\n"
 
     def leave(root: Path) -> None:
         if name == "payload":
             (root / "image-build").mkdir()
         elif name == "admin-key":
             (root / "ProgramData" / "ssh" / "administrators_authorized_keys").write_text(key)
-        elif name == "user-key":
+        elif name in USER_KEYS:
             (root / "Users" / "student" / ".ssh").mkdir()
-            (root / "Users" / "student" / ".ssh" / "authorized_keys").write_text("# lab\n" + key)
+            (root / "Users" / "student" / ".ssh" / "authorized_keys").write_text(
+                f"# lab\nssh-ed25519 {USER_KEYS[name]}\n")
         elif name == "values":
             (root / "ProgramData" / "LabPlayground").mkdir()
             (root / "ProgramData" / "LabPlayground" / "deployment.json").write_text("{}")
@@ -1665,6 +1676,8 @@ def _windows_leftover(name: str):
     ("payload", {}, "build payload present"),
     ("admin-key", {}, "build key present"),
     ("user-key", {}, "build key present"),
+    ("no-comment", {}, "build key present"),
+    ("other-comment", {}, "build key present"),
     ("values", {}, "deployment values present"),
     ("sshd-running", {"status": "Running"}, "ssh is on"),
     ("sshd-manual", {"start": "Manual"}, "ssh is on"),
@@ -1675,6 +1688,12 @@ def test_proof_open_names_each_leftover(tmp_path, name, sshd, finding):
     assert ran.log == SSHD_OPENED, ran.out
     # Only the proof's key may log in, whatever the file held.
     assert ran.keys == [PROOF_KEY], ran.out
+
+
+@requires_ntfs_acl
+def test_proof_open_another_key_is_not_the_build_key(tmp_path):
+    ran = _proof_open(tmp_path, _windows_leftover("other-key"))
+    assert ran.result == ["ok"], ran.out
 
 
 @requires_ntfs_acl

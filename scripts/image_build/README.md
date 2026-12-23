@@ -364,8 +364,9 @@ Setup never runs in a proof: it would repair what the proof is there to find.
    unless the recipe set `KEEP_SSH=yes`;
 4. waits for SSH, and fails the proof on any finding of the script:
    - `build payload present`: `/tmp/image-build` or `C:\image-build`;
-   - `build key present`: the build's SSH key in an `authorized_keys` file of
-     root or any user, or in Windows' `administrators_authorized_keys`;
+   - `build key present`: the build's SSH key, whatever its comment, in an
+     `authorized_keys` file of root or any user, or in Windows'
+     `administrators_authorized_keys`;
    - `deployment values present`: a `deployment.json` of the per-deployment
      values receiver;
    - `ssh is on`: SSH running or enabled, unless `KEEP_SSH=yes`;

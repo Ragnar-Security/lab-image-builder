@@ -2,8 +2,8 @@
 # image should not have carried. The counterpart of proof_open_linux.sh, which
 # explains the order: findings first, then access, whatever was found.
 #
-# Runs as SYSTEM in the copy, before anyone can log in. $BuildRunId is the
-# comment of the build's own key. The result is
+# Runs as SYSTEM in the copy, before anyone can log in. $BuildKey is the base64
+# field of the build's own public key. The result is
 # C:\ProgramData\image-proof\result.txt, for SYSTEM and Administrators only:
 # "ok" or "failed" on the first line, then one finding per line. Exit 0 means
 # access was opened.
@@ -13,7 +13,7 @@
 # get in that step's way and hide an image whose sshd never comes up.
 # (The tests pass their own tree as $Root and their own SID as $AdminSid.)
 param(
-    [Parameter(Mandatory = $true)][string]$BuildRunId,
+    [Parameter(Mandatory = $true)][string]$BuildKey,
     [switch]$KeepSsh,
     [Parameter(Mandatory = $true)][string]$PublicKey,
     [string]$Root = 'C:',
@@ -28,7 +28,7 @@ if (Test-Path -LiteralPath "$Root\image-build") { $findings += 'build payload pr
 $keyFiles = @($keys) + @(Get-ChildItem -Path "$Root\Users\*\.ssh\authorized_keys" -Force -ErrorAction SilentlyContinue |
     ForEach-Object { $_.FullName })
 foreach ($file in $keyFiles) {
-    if ((Test-Path -LiteralPath $file) -and (Select-String -LiteralPath $file -SimpleMatch $BuildRunId -Quiet)) {
+    if ((Test-Path -LiteralPath $file) -and (Select-String -LiteralPath $file -SimpleMatch $BuildKey -CaseSensitive -Quiet)) {
         $findings += 'build key present'
         break
     }

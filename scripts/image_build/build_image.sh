@@ -764,13 +764,14 @@ read_host_keys() {
 
 # Write the guest script that opens a copy of the image to file $1, with its
 # arguments filled in: backends hand it to a platform that runs a script as
-# text and takes no arguments for it.
+# text and takes no arguments for it. The build's key goes in as the key itself:
+# its comment is optional, and a copy of the key may have lost it.
 write_open_script() {
   local key keep=""
   key="$(<"$TMP_DIR/key.pub")"
   if [ "$OS_FAMILY" = linux ]; then
     {
-      printf '#!/usr/bin/env bash\nset -- %s %s %s\n' "$(sq "$BUILD_RUN_ID")" "$KEEP_SSH" "$(sq "$key")"
+      printf '#!/usr/bin/env bash\nset -- %s %s %s\n' "$(sq "$BUILD_KEY")" "$KEEP_SSH" "$(sq "$key")"
       cat "$SCRIPT_DIR/proof_open_linux.sh"
     } >"$1"
   else
@@ -778,7 +779,7 @@ write_open_script() {
     {
       printf '& {\n'
       cat "$SCRIPT_DIR/proof_open_windows.ps1"
-      printf "} -BuildRunId '%s'%s -PublicKey '%s'\n" "$BUILD_RUN_ID" "$keep" "$key"
+      printf "} -BuildKey '%s'%s -PublicKey '%s'\n" "$BUILD_KEY" "$keep" "$key"
     } >"$1"
   fi
 }
@@ -1220,7 +1221,6 @@ new_run_key() {
 }
 
 new_run_id
-BUILD_RUN_ID="$RUN_ID"
 # The image carries the build's minute, which is in its run ID.
 IMAGE_NAME="$IMAGE_PREFIX-$SHA7-${RUN_ID:3:12}"
 if ! [[ "$IMAGE_NAME" =~ ^[a-z]([-a-z0-9]*[a-z0-9])?$ ]] || [ "${#IMAGE_NAME}" -gt 63 ]; then
@@ -1255,6 +1255,8 @@ done
 
 make_tmp_dir
 new_run_key
+# The key without its type and comment. A proof looks for it in the image.
+read -r _ BUILD_KEY _ <"$TMP_DIR/key.pub"
 
 if [ "$DRY_RUN" = 1 ]; then
   log "DRY RUN: nothing that reaches a VM or a cloud is executed"

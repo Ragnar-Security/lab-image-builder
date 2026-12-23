@@ -60,7 +60,8 @@ fi
 [[ "$SNIPPETS" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--snippets must be a storage name (got '$SNIPPETS')"
 check_common_options 20G
 
-SNIPPET_FILE="$NAME-user.yaml"
+name_run
+SNIPPET_FILE="$RUN_NAME-user.yaml"
 
 # --- checks (read-only, in both modes) -------------------------------------
 check_cluster
@@ -81,9 +82,6 @@ fi
 snippet_path="$(pve pvesm path "$SNIPPETS:snippets/$SNIPPET_FILE")" \
     || die "storage $SNIPPETS has no snippets content type"
 pve test -d "$(dirname "$snippet_path")" || die "snippet directory $(dirname "$snippet_path") does not exist on $PVE_NODE"
-if pve test -e "$snippet_path"; then
-    die "$snippet_path already exists; remove it or pick another --date"
-fi
 
 if [ "$APPLY" -eq 1 ]; then say "== base template: APPLY =="; else say "== base template: dry run (nothing will change) =="; fi
 say "VM $VMID '$NAME' on $PVE_NODE: disk $DISK on $PVE_STORAGE, net0 $PVE_BUILD_BRIDGE VLAN $PVE_BUILD_VLAN (DHCP)"
@@ -98,11 +96,12 @@ say "  guests in 8000-8999 now:${in_block:+$'\n'$in_block}${in_block:- none}"
 
 # The node-side fetch of the cloud image: download beside the target, check
 # the pinned SHA-256, and only then move it into place; a failed or wrong
-# download leaves nothing behind. $1 path, $2 URL, $3 SHA-256.
+# download leaves nothing behind. $1 path, $2 URL, $3 SHA-256, $4 this run's
+# name, so that two runs do not write or remove one download.
 fetch_script() {
     cat <<'EOF'
 set -eu
-part="$1.part"
+part="$1.$4.part"
 trap 'rm -f "$part"' EXIT
 curl -fsSL --retry 3 -o "$part" "$2"
 got="$(sha256sum "$part" | cut -d' ' -f1)"
@@ -133,11 +132,11 @@ arm_cleanup
 # --- apply -----------------------------------------------------------------
 say "  marker:    $RUN_TAG (in the description until the VM is a template)"
 if [ "$IMAGE_FETCH" -eq 1 ]; then
-    run sh -c "$(fetch_script)" fetch "$IMAGE" "$IMAGE_URL" "$IMAGE_SHA256" \
+    run sh -c "$(fetch_script)" fetch "$IMAGE" "$IMAGE_URL" "$IMAGE_SHA256" "$RUN_NAME" \
         || die "fetching $IMAGE_URL to $IMAGE on $PVE_NODE failed (see above); nothing was created"
 fi
 if [ "$APPLY" -eq 1 ]; then
-    # The path was checked absent above: what is there from now on is ours.
+    # The file carries this run's name: what is there is ours.
     RUN_FILE_ARMED=1
     say "+ write $snippet_path"
     user_data | pve_in sh -c "cat > $(q "$snippet_path")"
@@ -201,9 +200,7 @@ fi
 # The cloud-init drive goes: a clone that kept it would replay its config.
 run qm set "$VMID" --delete ide2,cicustom,ipconfig0
 if [ "$APPLY" -eq 1 ]; then
-    if pve qm config "$VMID" | grep -E 'cloudinit|cicustom|ipconfig|^unused'; then
-        die "VM $VMID still has a cloud-init drive or an unused volume (above)"
-    fi
+    require_config_without 'cloudinit|cicustom|ipconfig|^unused' "a cloud-init drive or an unused volume"
 fi
 run qm template "$VMID"
 # A template is finished: from here a failure is reported, never destroyed.

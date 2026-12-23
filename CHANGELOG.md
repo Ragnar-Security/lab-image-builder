@@ -135,6 +135,22 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Proxmox: a build that outlives its expiry can no longer configure, start or
+  publish another build's VM. Build steps, cleanup and `--reap` exclude each
+  other per VMID. Do not run this version and an older one on one cluster at
+  the same time: older versions ignore the lock.
+- A signal destroys the build VM promptly even when a platform read hangs.
+  The destroy at the end of a build honours
+  `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`.
+- AWS: extra volumes the base AMI maps are deleted with the build instance.
+  The saved image keeps the base AMI's own setting for them.
+- `sync_template.sh`: a leftover backup no longer blocks an automated copy,
+  reusing a backup on the target node completes, and a run by hand offers
+  only complete backups of finished runs. Backups it did not create are kept.
+- Proxmox bases: two runs for one OS and date no longer delete each other's
+  files, and a failed final config read stops the run.
+- The Linux seal removes a standalone `/var/lib/dbus/machine-id`.
+- Concurrent first builds no longer lose a build-log row.
 - Every clone of a Windows image gets its own SSH host keys. Before, a
   Windows image kept its build VM's keys: every clone of a `KEEP_SSH=yes`
   image presented the same host key, and every clone of any Windows image

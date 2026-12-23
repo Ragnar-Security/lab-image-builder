@@ -895,6 +895,7 @@ def test_azure_destroy_rechecks_tags(tmp_path):
     script = (f"source {shlex.quote(str(AZURE_BACKEND))}\n"
               f"AZ_SUBSCRIPTION_ID={SUB}\nDRY_RUN=0\n"
               "query() { shift; \"$@\"; }\nmutate() { \"$@\"; }\ndie() { echo \"$*\" >&2; exit 1; }\n"
+              "capture() { local n=\"$1\" v rc=0; shift; v=\"$(\"$@\")\" || rc=$?; printf -v \"$n\" %s \"$v\"; return $rc; }\n"
               f"az group delete --subscription {SUB} --name {old} --yes\n"
               f"backend_destroy_id {old}\n")
     gone = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True,

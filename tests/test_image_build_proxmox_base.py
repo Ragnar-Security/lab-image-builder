@@ -52,11 +52,18 @@ CLOUD_SHA = hashlib.sha256(CLOUD_BYTES).hexdigest()
 #   FAKE_QM_CREATE=foreign  qm create finds the VMID taken by someone else's VM
 #                           (it appears there) and fails
 #   FAKE_QM_FAIL_ON=<sub>   that qm subcommand fails; "template" converts first
+#   FAKE_QM_CONFIG_FAIL_ONCE=1  the first `qm config` fails, as when the SSH
+#                           session drops; later ones answer
+#   FAKE_RACE=<dir>|<text>  a command containing <text> waits until two runs
+#                           have reached it, so both are past their checks
+#   FAKE_CREATE_AFTER=<file>  qm create waits for <file> to exist
 #   FAKE_RM_FAIL=1          rm of a snippet fails and leaves the file
 #   curl -o <file> <url>    writes FAKE_CURL_BODY (default "cloud image") to
 #                           <file>; FAKE_CURL_FAIL=1 makes it fail (exit 22)
+# A PowerShell `qm guest exec` is answered as a Windows guest that installs
+# and updates without a hitch would.
 FAKE_PVE = r'''#!/usr/bin/env python3
-import json, os, shlex, shutil, subprocess, sys, time
+import base64, json, os, shlex, shutil, subprocess, sys, time
 
 prog, argv = os.path.basename(sys.argv[0]), sys.argv[1:]
 nodebin = os.environ["FAKE_PVE_NODEBIN"]
@@ -66,6 +73,28 @@ def real(name):
     path = os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep)
                            if os.path.abspath(p) != os.path.abspath(nodebin))
     return shutil.which(name, path=path)
+
+
+def wait_for(ready):
+    deadline = time.time() + 30
+    while not ready():
+        if time.time() > deadline:
+            sys.exit("fake pve: the other run never came")
+        time.sleep(0.02)
+
+
+def windows_guest(script, g):
+    if "firstlogon.done" in script:
+        return "ok\n"
+    if ".status)" in script:
+        return "exit 0|1\n"
+    if "TrustedInstaller" in script:
+        return "1 Stopped\n"
+    if "RebootPending" in script:
+        return "False\n"
+    if "sysprep.exe" in script:
+        g["status"] = "stopped"
+    return "1\n" if "Get-WinEvent" in script else ""
 
 
 if prog == "ssh":
@@ -83,6 +112,10 @@ if prog == "ssh":
     if user != "root" or host not in nodes:
         print("ssh: connect to host %s: unexpected target" % host, file=sys.stderr)
         sys.exit(255)
+    race, _, text = os.environ.get("FAKE_RACE", "").partition("|")
+    if race and text in cmd:
+        open(os.path.join(race, str(os.getppid())), "w").close()
+        wait_for(lambda: len(os.listdir(race)) >= 2)
     env = dict(os.environ, FAKE_PVE_NODE=nodes[host], PATH=nodebin + os.pathsep + os.environ["PATH"])
     sys.exit(subprocess.run(["sh", "-c", cmd], env=env, stdin=stdin).returncode)
 
@@ -111,6 +144,12 @@ if prog == "curl":
     with open(argv[argv.index("-o") + 1], "w") as f:
         f.write(os.environ.get("FAKE_CURL_BODY", "cloud image"))
     sys.exit(0)
+if prog == "genisoimage":
+    with open(argv[argv.index("-o") + 1], "w") as f:
+        f.write("answer ISO")
+    sys.exit(0)
+if argv[:1] == ["create"] and os.environ.get("FAKE_CREATE_AFTER"):
+    wait_for(lambda: os.path.exists(os.environ["FAKE_CREATE_AFTER"]))
 
 path = os.environ["PVE_STATE"]
 with open(path) as f:
@@ -118,9 +157,16 @@ with open(path) as f:
 guests = state["guests"]
 
 
-def done(code=0):
-    with open(path, "w") as f:
+def save():
+    # Replaced whole: two runs may use the node at once.
+    temp = "%s.%d" % (path, os.getpid())
+    with open(temp, "w") as f:
         json.dump(state, f)
+    os.replace(temp, path)
+
+
+def done(code=0):
+    save()
     sys.exit(code)
 
 
@@ -181,8 +227,7 @@ elif prog == "qm":
         if mode == "fail":
             done(255)
         if mode == "hang":
-            with open(path, "w") as f:
-                json.dump(state, f)
+            save()
             open(os.environ["FAKE_READY"], "w").close()
             time.sleep(60)
         done()
@@ -191,6 +236,9 @@ elif prog == "qm":
         refuse("Configuration file 'nodes/%s/qemu-server/%s.conf' does not exist" % (node, vmid))
     if sub == fail_on and sub != "template":
         refuse("fake qm: %s failed" % sub)
+    if sub == "config" and os.environ.get("FAKE_QM_CONFIG_FAIL_ONCE") and not state.get("config_failed"):
+        state["config_failed"] = True
+        refuse("Connection reset by peer")
     if sub == "set":
         o = opts(w[3:])
         for key in o.pop("delete", "").split(","):
@@ -202,7 +250,7 @@ elif prog == "qm":
                 g["config"][key] = value
     elif sub == "resize":
         g["config"]["size"] = w[4]
-    elif sub == "start":
+    elif sub in ("start", "reboot"):
         g["status"] = "running"
     elif sub in ("shutdown", "stop"):
         g["status"] = "stopped"
@@ -226,6 +274,8 @@ elif prog == "qm":
             if "--pass-stdin" in w:
                 sys.stdin.read()
             out = "status: done\n" if "cloud-init" in w and "status" in w else "finalized\n"
+            if "-EncodedCommand" in w:
+                out = windows_guest(base64.b64decode(w[-1]).decode("utf-16-le"), g)
             print(json.dumps({"exitcode": 0, "exited": 1, "out-data": out}))
         elif w[2:5:2] != ["cmd", "ping"]:
             refuse("unexpected: " + shlex.join(w))
@@ -291,8 +341,9 @@ def _cmds(tmp_path: Path) -> list:
     return log.read_text().splitlines() if log.exists() else []
 
 
-def _snippet(tmp_path: Path) -> Path:
-    return tmp_path / "snippets" / f"{NAME}-user.yaml"
+def _snippets(tmp_path: Path) -> list:
+    """Every user-data snippet on the node now, whichever run wrote it."""
+    return sorted((tmp_path / "snippets").iterdir())
 
 
 def _marker(tmp_path: Path) -> str:
@@ -312,7 +363,7 @@ def _assert_cleaned_up(tmp_path: Path, result):
     assert destroys == ["qm destroy 8000 --purge 1"], _cmds(tmp_path)
     assert "VM 8000" in result.stderr and "destroyed" in result.stderr, result.stderr
     assert marker in result.stderr, result.stderr
-    assert not _snippet(tmp_path).exists(), result.stderr
+    assert _snippets(tmp_path) == [], result.stderr
 
 
 # --- the normal paths -------------------------------------------------------------
@@ -324,7 +375,7 @@ def test_dry_run_changes_nothing(tmp_path):
     assert result.stdout == ""
     assert "would run: qm create 8000 " in result.stderr
     assert _state(tmp_path) == {}
-    assert not _snippet(tmp_path).exists()
+    assert _snippets(tmp_path) == []
     changes = [c for c in _cmds(tmp_path)
                if c.startswith(("qm create", "qm set", "qm destroy", "qm template", "rm "))]
     assert changes == [], changes
@@ -341,7 +392,7 @@ def test_apply_builds_template_and_removes_snippet(tmp_path):
     assert marker not in g["description"] and "under construction" not in g["description"]
     assert g["description"].startswith(f"{NAME}: Ubuntu 24.04 cloud image noble.img sha256 ")
     assert not {"ide2", "cicustom", "ipconfig0"} & set(g["config"]), g["config"]
-    assert not _snippet(tmp_path).exists()
+    assert _snippets(tmp_path) == []
     assert not any(c.startswith(("qm destroy", "qm stop")) for c in _cmds(tmp_path))
 
 
@@ -375,7 +426,7 @@ def test_release_names_the_template_and_enables_its_ssh_unit(tmp_path, release):
     dry = _run(tmp_path / "dry", "--release", release)
     assert dry.returncode == 0, dry.stderr
     assert f"VM 8000 '{name}'" in dry.stderr, dry.stderr
-    assert f"snippets/{name}-user.yaml" in dry.stderr, dry.stderr
+    assert re.search(rf"snippets/{name}-\d{{14}}-[0-9a-f]{{8}}-user\.yaml", dry.stderr), dry.stderr
     # Ubuntu 22.10 moved port 22 to ssh.socket; before it ssh.service owns it,
     # and enabling ssh.socket there as well makes the two units conflict.
     assert f"[systemctl, enable, {unit}]" in dry.stderr, dry.stderr
@@ -387,7 +438,7 @@ def test_release_names_the_template_and_enables_its_ssh_unit(tmp_path, release):
     g = _state(tmp_path / "apply")["8000"]
     assert g["template"] == 1 and g["name"] == name, g
     assert g["description"].startswith(f"{name}: Ubuntu {version} cloud image noble.img sha256 "), g
-    assert not (tmp_path / "apply" / "snippets" / f"{name}-user.yaml").exists()
+    assert _snippets(tmp_path / "apply") == []
 
 
 # --- the cloud image is pinned: a dated URL and its SHA-256, checked fail-closed ---
@@ -441,7 +492,7 @@ def test_apply_fetches_a_missing_image_and_checks_it(tmp_path):
                    "--sha256", CLOUD_SHA)
     assert result.returncode == 0, result.stderr
     assert image.read_bytes() == CLOUD_BYTES
-    assert not (tmp_path / "fetched.img.part").exists()
+    assert list(tmp_path.glob("fetched.img.*")) == []
     cmds = _cmds(tmp_path)
     fetch = [i for i, c in enumerate(cmds) if c.startswith("curl ")]
     create = [i for i, c in enumerate(cmds) if c.startswith("qm create ")]
@@ -458,9 +509,9 @@ def test_fetched_image_with_the_wrong_checksum_fails_closed(tmp_path):
     result = _bare(tmp_path, "--apply", "--image", str(image), "--image-url", url, "--sha256", sha)
     assert result.returncode == 1, result.stderr
     assert sha in result.stderr and CLOUD_SHA in result.stderr, result.stderr
-    assert not image.exists() and not (tmp_path / "fetched.img.part").exists()
+    assert list(tmp_path.glob("fetched.img*")) == []
     assert not any(c.startswith("qm ") for c in _cmds(tmp_path)), _cmds(tmp_path)
-    assert _state(tmp_path) == {} and not _snippet(tmp_path).exists()
+    assert _state(tmp_path) == {} and _snippets(tmp_path) == []
 
 
 def test_failed_fetch_fails_closed(tmp_path):
@@ -468,7 +519,7 @@ def test_failed_fetch_fails_closed(tmp_path):
     result = _bare(tmp_path, "--apply", "--image", str(image), "--image-url", PINS["2404"][0],
                    "--sha256", CLOUD_SHA, FAKE_CURL_FAIL="1")
     assert result.returncode == 1, result.stderr
-    assert not image.exists() and not (tmp_path / "fetched.img.part").exists()
+    assert list(tmp_path.glob("fetched.img*")) == []
     assert not any(c.startswith("qm ") for c in _cmds(tmp_path)), _cmds(tmp_path)
 
 
@@ -557,6 +608,48 @@ def test_failure_midway_destroys_vm_and_removes_snippet(tmp_path):
     _assert_cleaned_up(tmp_path, result)
 
 
+def test_unreadable_final_config_makes_no_template(tmp_path):
+    # The read that looks for a leftover cloud-init drive fails: that is not
+    # the answer "none", so the VM never becomes a template.
+    result = _run(tmp_path, "--apply", FAKE_QM_CONFIG_FAIL_ONCE="1")
+    _assert_cleaned_up(tmp_path, result)
+    assert result.stdout == ""
+    assert not any(c.startswith("qm template") for c in _cmds(tmp_path)), _cmds(tmp_path)
+    assert "cannot read the config of VM 8000" in result.stderr, result.stderr
+
+
+def race_two_runs(tmp_path: Path, args: list, env: dict, text: str, files: Path) -> tuple:
+    """Two runs of one base and date, both past their checks before either
+    writes its file (`text` is in the command that starts writing). The first
+    gets the VMID and is still running when the second, refused the VMID,
+    has cleaned up. Returns the second's result and the names in `files` at
+    that moment, then stops the first."""
+    race = tmp_path / "race"
+    race.mkdir()
+    env = dict(env, FAKE_RACE=f"{race}|{text}")
+    pipes = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    first = subprocess.Popen(args, env=dict(env, FAKE_QM_CREATE="hang"), start_new_session=True, **pipes)
+    try:
+        second = subprocess.run(args, env=dict(env, FAKE_CREATE_AFTER=env["FAKE_READY"]), timeout=60, **pipes)
+        left = sorted(f.name for f in files.iterdir())
+        os.killpg(first.pid, signal.SIGTERM)
+        first.communicate(timeout=60)
+    finally:
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+    return second, left
+
+
+def test_two_runs_of_one_base_keep_their_own_snippets(tmp_path):
+    second, left = race_two_runs(tmp_path, _args(tmp_path, "--apply"), _env(tmp_path), "cat > ",
+                                 tmp_path / "snippets")
+    assert second.returncode != 0 and "already exists" in second.stderr, second.stderr
+    # The first run's VM still boots from its snippet.
+    assert len(left) == 1, (left, second.stderr)
+    assert f"marker:    proxmox-base-build={left[0][len(NAME) + 1:-len('-user.yaml')]}" not in second.stderr
+    assert _snippets(tmp_path) == [] and _state(tmp_path) == {}
+
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
 def test_signal_during_create_destroys_the_vm(tmp_path, sig):
     env = _env(tmp_path, FAKE_QM_CREATE="hang")
@@ -586,7 +679,7 @@ def test_vm_without_this_runs_marker_is_never_destroyed(tmp_path):
     assert g["name"] == "someone-else" and g["status"] == "running", g
     assert not any(c.startswith(("qm stop", "qm destroy")) for c in _cmds(tmp_path)), _cmds(tmp_path)
     assert "VM 8000" in result.stderr and "NOT destroyed" in result.stderr, result.stderr
-    assert not _snippet(tmp_path).exists()
+    assert _snippets(tmp_path) == []
 
 
 def test_vm_that_became_a_template_is_never_destroyed(tmp_path):
@@ -596,7 +689,7 @@ def test_vm_that_became_a_template_is_never_destroyed(tmp_path):
     assert _state(tmp_path)["8000"]["template"] == 1
     assert not any(c.startswith(("qm stop", "qm destroy")) for c in _cmds(tmp_path)), _cmds(tmp_path)
     assert "template" in result.stderr and "8000" in result.stderr, result.stderr
-    assert not _snippet(tmp_path).exists()
+    assert _snippets(tmp_path) == []
 
 
 # --- finding 2: the snippet is always removed, loudly when it cannot be ------------
@@ -605,9 +698,9 @@ def test_vm_that_became_a_template_is_never_destroyed(tmp_path):
 def test_snippet_that_cannot_be_removed_after_success_is_reported(tmp_path):
     result = _run(tmp_path, "--apply", FAKE_RM_FAIL="1")
     assert result.returncode != 0, result.stderr
-    assert _snippet(tmp_path).exists()
+    [snippet] = _snippets(tmp_path)
     assert _state(tmp_path)["8000"]["template"] == 1
-    assert "ERROR" in result.stderr and str(_snippet(tmp_path)) in result.stderr, result.stderr
+    assert "ERROR" in result.stderr and str(snippet) in result.stderr, result.stderr
     assert "NOT deleted" in result.stderr, result.stderr
 
 
@@ -615,6 +708,6 @@ def test_snippet_that_cannot_be_removed_after_failure_is_reported(tmp_path):
     result = _run(tmp_path, "--apply", FAKE_QM_CREATE="fail", FAKE_RM_FAIL="1")
     assert result.returncode != 0
     assert "8000" not in _state(tmp_path), result.stderr
-    assert _snippet(tmp_path).exists()
-    assert "ERROR" in result.stderr and str(_snippet(tmp_path)) in result.stderr, result.stderr
+    [snippet] = _snippets(tmp_path)
+    assert "ERROR" in result.stderr and str(snippet) in result.stderr, result.stderr
     assert "NOT deleted" in result.stderr, result.stderr

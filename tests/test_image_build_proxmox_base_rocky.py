@@ -10,7 +10,7 @@ import pytest
 
 from tests.test_image_build import IMAGE_BUILD
 from tests.test_image_build_proxmox_base import (CLOUD_SHA, DATE, _cmds, _env, _marker,
-                                                 _state)
+                                                 _snippets, _state)
 
 SCRIPT = IMAGE_BUILD / "proxmox_base_rocky.sh"
 NAME = f"base-rocky-9-{DATE}"
@@ -24,16 +24,12 @@ def _run(tmp_path: Path, *extra, image=True, **env_extra):
                           text=True, timeout=120, stdin=subprocess.DEVNULL)
 
 
-def _snippet(tmp_path: Path) -> Path:
-    return tmp_path / "snippets" / f"{NAME}-user.yaml"
-
-
 def test_dry_run_prints_the_rocky_first_boot_and_finalize(tmp_path):
     result = _run(tmp_path)
     assert result.returncode == 0, result.stderr
     out = result.stderr
     assert f"VM 8000 '{NAME}'" in out, out
-    assert _state(tmp_path) == {} and not _snippet(tmp_path).exists()
+    assert _state(tmp_path) == {} and _snippets(tmp_path) == []
     # The user: builder only, passwordless sudo, no key, no password.
     assert "  - name: builder" in out and 'sudo: "ALL=(ALL) NOPASSWD:ALL"' in out
     assert "lock_passwd: true" in out and "ssh_authorized_keys" not in out
@@ -69,7 +65,7 @@ def test_apply_builds_template_and_removes_snippet(tmp_path):
     assert g["description"].startswith(f"{NAME}: Rocky Linux 9 cloud image noble.img sha256 "), g
     assert "proxmox_base_rocky.sh" in g["description"]
     assert not {"ide2", "cicustom", "ipconfig0"} & set(g["config"]), g["config"]
-    assert not _snippet(tmp_path).exists()
+    assert _snippets(tmp_path) == []
 
 
 ROCKY_URL = ("https://dl.rockylinux.org/pub/rocky/9.9/images/x86_64/"
@@ -106,7 +102,7 @@ def test_fetched_image_with_the_wrong_checksum_fails_closed(tmp_path):
     result = _run(tmp_path, "--apply", "--image", str(image), "--image-url", ROCKY_URL,
                   "--sha256", ROCKY_SHA, image=False)
     assert result.returncode == 1, result.stderr
-    assert not image.exists() and not (tmp_path / "fetched.qcow2.part").exists()
+    assert list(tmp_path.glob("fetched.qcow2*")) == []
     assert not any(c.startswith("qm ") for c in _cmds(tmp_path)), _cmds(tmp_path)
 
 
@@ -140,7 +136,7 @@ def test_failure_midway_destroys_only_this_runs_vm(tmp_path):
     assert "8000" not in _state(tmp_path), result.stderr
     assert [c for c in _cmds(tmp_path) if c.startswith("qm destroy")] == ["qm destroy 8000 --purge 1"]
     assert _marker(tmp_path) in result.stderr
-    assert not _snippet(tmp_path).exists()
+    assert _snippets(tmp_path) == []
 
 
 def test_release_is_an_ubuntu_option_only(tmp_path):

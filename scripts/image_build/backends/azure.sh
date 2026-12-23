@@ -128,11 +128,18 @@ _az_valid_minute() {
 # run, the placeholder @absent reads as not found.
 _AZ_OUT=""
 _AZ_FOUND=0
+# `query` with its stderr in file $1. The redirection is made here, in the
+# child: one on `capture` would also hide what the exit trap logs.
+_az_query_err_to() {
+  local err="$1"
+  shift
+  query "$@" 2>"$err"
+}
 _az_read() {
   local placeholder="$1" what="$2" absent=" $3 " err rc=0 codes code ok
   shift 3
-  err="$(mktemp "${TMPDIR:-/tmp}/az-read.XXXXXX")"
-  _AZ_OUT="$(query "$placeholder" "$@" 2>"$err")" || rc=$?
+  err="$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/az-read.XXXXXX")"
+  capture _AZ_OUT _az_query_err_to "$err" "$placeholder" "$@" || rc=$?
   _AZ_OUT="${_AZ_OUT//$'\r'/}"
   if [ "$rc" -eq 0 ]; then
     cat "$err" >&2
@@ -246,18 +253,18 @@ _az_base_facts() {
     ostype=Windows
   fi
   if [[ "$base" =~ $_AZ_URN_RE ]]; then
-    row="$(query "$ostype"$'\t'V2 az vm image show --subscription "$AZ_SUBSCRIPTION_ID" \
+    capture row query "$ostype"$'\t'V2 az vm image show --subscription "$AZ_SUBSCRIPTION_ID" \
       --location "$AZ_BUILD_LOCATION" --urn "$base" \
-      --query '[[osDiskImage.operatingSystem, hyperVGeneration]]' --output tsv)"
+      --query '[[osDiskImage.operatingSystem, hyperVGeneration]]' --output tsv
     IFS=$'\t' read -r os gen <<< "${row//$'\r'/}"
     state=Generalized
   else
     row="$(_az_match_ci "$base" "$_AZ_VERSION_ID_RE")" || die "azure: base '$base' is neither a URN nor a gallery image-version ID"
     read -r -d '' -a parts <<< "$row" || true
-    row="$(query "$ostype"$'\t'Generalized$'\t'V2 az sig image-definition show \
+    capture row query "$ostype"$'\t'Generalized$'\t'V2 az sig image-definition show \
       --subscription "${parts[0]}" --resource-group "${parts[1]}" --gallery-name "${parts[2]}" \
       --gallery-image-definition "${parts[3]}" \
-      --query '[[osType, osState, hyperVGeneration]]' --output tsv)"
+      --query '[[osType, osState, hyperVGeneration]]' --output tsv
     IFS=$'\t' read -r os state gen <<< "${row//$'\r'/}"
   fi
   # An image that names no generation is generation 1.
@@ -363,9 +370,9 @@ _az_run_ssh_setup() {
     command=RunShellScript
     _az_linux_ssh_script "$key" > "$script"
   fi
-  out="$(mutate az vm run-command invoke --subscription "$AZ_SUBSCRIPTION_ID" \
+  capture out mutate az vm run-command invoke --subscription "$AZ_SUBSCRIPTION_ID" \
     --resource-group "$rg" --name "$vm" --command-id "$command" --scripts "@$script" \
-    --query 'value[].message' --output tsv)"
+    --query 'value[].message' --output tsv
   if [ "$DRY_RUN" = 1 ]; then
     return 0
   fi
@@ -435,6 +442,13 @@ _az_put_status() {
     END { if (n == 1 && s ~ /^[0-9][0-9][0-9]$/) print s }' "$1"
 }
 
+# This run's tags as read back from group $1; fails if the group is absent.
+_az_read_back() {
+  _az_group_tags "$1" "$RUN_ID"$'\t'"$BUILD_EXPIRES_UTC"$'\t'"$_AZ_NONCE"$'\t'"$_AZ_NONCE"
+  [ "$_AZ_FOUND" = 1 ] || return 1
+  printf '%s\n' "$_AZ_OUT"
+}
+
 _az_create_group() {
   local rg="$1" dir="$2" url body log rc=0 status errors trc=0 rrc=0 back="" tag="" expires="" owner="" creating=""
   url="/subscriptions/$AZ_SUBSCRIPTION_ID/resourcegroups/$rg?api-version=$_AZ_RG_API"
@@ -474,9 +488,7 @@ _az_create_group() {
     --output none >&2 || trc=$?
   if [ "$trc" -eq 0 ]; then
     set +e
-    back="$(set -e; _az_group_tags "$rg" "$RUN_ID"$'\t'"$BUILD_EXPIRES_UTC"$'\t'"$_AZ_NONCE"$'\t'"$_AZ_NONCE"
-            [ "$_AZ_FOUND" = 1 ] || exit 1
-            printf '%s\n' "$_AZ_OUT")"
+    capture back _az_read_back "$rg"
     rrc=$?
     set -e
     IFS=$'\t' read -r tag expires owner creating <<< "$back"
@@ -555,8 +567,8 @@ backend_start() {
     _az_run_ssh_setup "$rg" "$vm" "$key" "$dir"
   fi
 
-  host="$(query 192.0.2.30 az vm show --subscription "$AZ_SUBSCRIPTION_ID" --resource-group "$rg" \
-    --name "$vm" --show-details --query publicIps --output tsv)"
+  capture host query 192.0.2.30 az vm show --subscription "$AZ_SUBSCRIPTION_ID" --resource-group "$rg" \
+    --name "$vm" --show-details --query publicIps --output tsv
   host="${host//$'\r'/}"
   [[ "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "azure: VM $vm has no public IPv4 address (got '$host')"
   BUILD_SSH_HOST="$host"
@@ -631,8 +643,8 @@ backend_save() {
     --tags "image-build-recipe=$IMAGE_BUILD_RECIPE" "image-build-commit=$IMAGE_BUILD_COMMIT" \
     --output none >&2 || rc=$?
   if [ "$rc" -eq 0 ]; then
-    row="$(query Succeeded az sig image-version show "${gallery[@]}" --gallery-image-version "$ver" \
-      --query provisioningState --output tsv)" || rc=$?
+    capture row query Succeeded az sig image-version show "${gallery[@]}" --gallery-image-version "$ver" \
+      --query provisioningState --output tsv || rc=$?
     row="${row//$'\r'/}"
   fi
   if [ "$rc" -ne 0 ] || [ "$row" != Succeeded ]; then

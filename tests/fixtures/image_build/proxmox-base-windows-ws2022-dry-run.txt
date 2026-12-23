@@ -3,12 +3,12 @@ hashing <TMP>/isos/Windows_Server_2022_EVAL.iso (a few minutes over NFS)
 VM 8000 'base-ws2022-20261113' on pve: disk 40G on build-store, net0 vmbrtest VLAN 999 (DHCP)
   install:   local:iso/Windows_Server_2022_EVAL.iso (sha256 66f53c068fa72b403080fc864c14197bc3756f921a5f5f5123334bb90e2cfb73)
   virtio:    local:iso/virtio-win-0.1.302.iso (sha256 ed0e5a8dd951b897dd4b935bba2597238fee37f4ac3e34f6727bb3f9231e62cb)
-  answer:    local:iso/base-ws2022-20261113-answer.iso (this run's; deleted afterwards)
+  answer:    local:iso/base-ws2022-20261113-<RUN>-answer.iso (this run's; deleted afterwards)
   updates:   Windows Update until none is left (at most 8 rounds)
   pve MemAvailable: 32 GiB
   guests in 8000-8999 now: none
-  marker:    proxmox-base-build=<MARKER> (in the description until the VM is a template)
-would write <TMP>/isos/base-ws2022-20261113-answer.iso from /tmp/base-ws2022-20261113-answer.<PID>: autounattend.xml (password elided), BASEBUILD.TAG, firstlogon.ps1 step.ps1 prepare.ps1 windows_update.ps1 cleanup.ps1 finalize.ps1 sysprep-unattend.xml randomize-admin.ps1 SetupComplete.cmd
+  marker:    proxmox-base-build=<RUN> (in the description until the VM is a template)
+would write <TMP>/isos/base-ws2022-20261113-<RUN>-answer.iso from /tmp/base-ws2022-20261113-<RUN>-answer: autounattend.xml (password elided), BASEBUILD.TAG, firstlogon.ps1 step.ps1 prepare.ps1 windows_update.ps1 cleanup.ps1 finalize.ps1 sysprep-unattend.xml randomize-admin.ps1 SetupComplete.cmd
     <?xml version="1.0" encoding="utf-8"?>
     <!--
       Unattended install of the Proxmox Windows base (proxmox_base_windows.sh).
@@ -146,7 +146,7 @@ would write <TMP>/isos/base-ws2022-20261113-answer.iso from /tmp/base-ws2022-202
         </component>
       </settings>
     </unattend>
-would run: qm create 8000 --name base-ws2022-20261113 --ostype win11 --localtime 0 --cores 4 --memory 8192 --agent enabled=1 --scsihw virtio-scsi-single --scsi0 build-store:40,discard=on --ide2 local:iso/Windows_Server_2022_EVAL.iso,media=cdrom --ide0 local:iso/virtio-win-0.1.302.iso,media=cdrom --ide3 local:iso/base-ws2022-20261113-answer.iso,media=cdrom --net0 virtio,bridge=vmbrtest,tag=999 --boot 'order=scsi0;ide2' --description 'proxmox-base-build=<MARKER> base-ws2022-20261113 under construction by proxmox_base_windows.sh; not a template yet'
+would run: qm create 8000 --name base-ws2022-20261113 --ostype win11 --localtime 0 --cores 4 --memory 8192 --agent enabled=1 --scsihw virtio-scsi-single --scsi0 build-store:40,discard=on --ide2 local:iso/Windows_Server_2022_EVAL.iso,media=cdrom --ide0 local:iso/virtio-win-0.1.302.iso,media=cdrom --ide3 local:iso/base-ws2022-20261113-<RUN>-answer.iso,media=cdrom --net0 virtio,bridge=vmbrtest,tag=999 --boot 'order=scsi0;ide2' --description 'proxmox-base-build=<RUN> base-ws2022-20261113 under construction by proxmox_base_windows.sh; not a template yet'
 would run: qm start 8000
 would wait for the guest agent (installed by the first automatic logon), then run as SYSTEM
   through the agent: step prepare; Windows Update rounds (reboot when asked); step cleanup;
@@ -155,6 +155,6 @@ would run: qm set 8000 --delete ide0,ide2,ide3
 would run: qm set 8000 --memory 4096 --cores 2 --boot order=scsi0
 would run: qm template 8000
 would run: qm set 8000 --description 'base-ws2022-20261113: Windows Server 2022 Standard Evaluation (Desktop Experience) from Windows_Server_2022_EVAL.iso sha256 66f53c068fa72b403080fc864c14197bc3756f921a5f5f5123334bb90e2cfb73, virtio-win virtio-win-0.1.302.iso sha256 ed0e5a8dd951b897dd4b935bba2597238fee37f4ac3e34f6727bb3f9231e62cb, Windows Update applied, built <TODAY> by scripts/image_build/proxmox_base_windows.sh. Sysprepped (generalize, oobe, mode:vm). Administrator only, random unrecorded password. OpenSSH Server, key login only, no keys; sshd starts after first-boot setup. QEMU guest agent. Evaluation licence.'
-would run: rm -f <TMP>/isos/base-ws2022-20261113-answer.iso
+would run: rm -f <TMP>/isos/base-ws2022-20261113-<RUN>-answer.iso
 
 Dry run only. Re-run with --apply to create template 8000.

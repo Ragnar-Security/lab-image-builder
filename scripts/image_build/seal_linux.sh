@@ -92,8 +92,13 @@ if command -v cloud-init >/dev/null 2>&1; then
   cloud-init clean --logs
 fi
 
-# 5. Machine identity.
+# 5. Machine identity. systemd fills an empty /etc/machine-id from D-Bus's
+#    copy when that is a file of its own, which would give every clone the
+#    build VM's ID; the usual symlink to /etc/machine-id stays.
 truncate -s 0 "$R/etc/machine-id"
+if [ -e "$R/var/lib/dbus/machine-id" ] && [ ! -L "$R/var/lib/dbus/machine-id" ]; then
+  rm -f "$R/var/lib/dbus/machine-id"
+fi
 
 # 6. Host keys. On Debian/Ubuntu, plus a drop-in that regenerates them at
 #    boot on a base without cloud-init: ssh.service's own

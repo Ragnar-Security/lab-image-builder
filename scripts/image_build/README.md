@@ -51,7 +51,8 @@ and printed.
 The trap holds up when the signal also killed the processes around the
 builder:
 
-- It sends TERM to the in-flight child (the setup `ssh`, an upload `scp`)
+- It sends TERM to the in-flight child (the setup `ssh`, an upload `scp`, a
+  read from the platform that never answers)
   and everything under it (found with `pgrep -P`), waits up to
   `IMAGE_BUILD_CHILD_STOP_SECONDS` (default 20), then KILLs whatever is
   left. The destroy's process tree is killed the same way at its bound.
@@ -65,8 +66,8 @@ builder:
   the exit code still says the build was stopped.
 - It ignores every further HUP, INT and TERM, and so do the tools the destroy
   runs, so a second signal (another Ctrl-C, a signal to the whole process
-  group) cannot cut the destroy short. The trap runs once; the destroy is run
-  once.
+  group) cannot cut the destroy short. The trap runs once, and tries the
+  destroy once.
 - Because it cannot be interrupted, the destroy is bounded instead: after
   `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS` (default 900) it is KILLed, and the
   trap prints one line starting `ERROR: the destroy did not finish` that
@@ -75,6 +76,11 @@ builder:
   finish (an Azure resource-group delete; on AWS, `aws ec2 wait
   instance-terminated`, which gives up after 10 minutes), so do not set the
   bound much lower on those backends.
+
+The destroy at the end of a successful save (step 11) has the same bound. If
+it fails or runs out of time, the trap tries once more; the build then exits 1
+even if that worked, because the image was saved and logged but the
+`templates.yaml` lines were not printed.
 
 To stop a build, signal the `build_image.sh` process itself
 (`kill -TERM <pid>`). Whether it shares a process group with whatever launched
@@ -220,8 +226,9 @@ boot after a reboot, and for the payload upload's retries.
 from.
 `IMAGE_BUILD_CHILD_STOP_SECONDS` (environment, default 20) and
 `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS` (environment, default 900) bound the
-exit trap: how long the running command gets after TERM before KILL, and how
-long the trap's destroy may run (see "What it does").
+end of a build: how long the exit trap gives the running command after TERM
+before KILL, and how long one destroy of the build VM may run, in the trap or
+as the build's last step (see "What it does").
 
 ## Recipe keys
 
@@ -334,7 +341,9 @@ path: it costs them two extra probes (20 seconds) per wait and nothing else.
 On Linux, `seal_linux.sh <yes|no>` always removes the payload, empties
 `/home/builder/.ssh/authorized_keys`, runs `passwd -l builder`, runs
 `cloud-init clean --logs` when cloud-init is present, empties
-`/etc/machine-id`, deletes the host keys, and empties shell history. Locking
+`/etc/machine-id` (and deletes a `/var/lib/dbus/machine-id` that is a file of
+its own, from which systemd would fill it again; the usual symlink stays),
+deletes the host keys, and empties shell history. Locking
 `builder`'s password does not stop the next build on a `KEEP_SSH=yes` base:
 with `UsePAM yes` (Ubuntu's and Rocky's default) sshd still accepts a public
 key for a password-locked account.
@@ -481,7 +490,11 @@ Two optional parts, used by Azure only so far:
 Every function runs with `errexit` in force. A step that may fail must be
 guarded inside the backend. Backends reach a platform only through two
 helpers: `mutate` for anything that creates, changes or deletes, and `query`
-for reads. That is what makes `--dry-run` safe.
+for reads. That is what makes `--dry-run` safe. `backend_start`,
+`backend_save` and `backend_reboot` store a read's output with
+`capture <name> query ...`, not `name="$(query ...)"`: bash handles a signal
+only after a `$(...)` has finished, so a read that hangs would keep the build
+VM alive.
 
 A backend may read these variables the core sets: `RUN_ID`,
 `BUILD_EXPIRES_UTC` (`yyyymmddhhmm`, UTC), `IMAGE_NAME`,
@@ -504,7 +517,7 @@ Where they go, per backend; everything else a build creates is removed with that
 | Backend | Tagged ownership unit |
 |---|---|
 | Proxmox | The build VM's description, as two space-separated words. |
-| AWS | The instance and its root volume. |
+| AWS | The instance and its volumes. |
 | GCP | The instance (labels); its boot disk is deleted with it and carries none. |
 | Azure | The build's own resource group (which holds the VM, NIC, public IP and disk). The group carries four tags, see "Azure"; the VM in it carries `image-build` and `image-build-expires`. |
 
@@ -623,6 +636,58 @@ when `qm config` says exactly that its config file does not exist,
 `/etc/pve/nodes` is readable, and no node holds the VMID. Any other failure
 to read the config (the cluster filesystem down, say) fails the destroy.
 
+**A build past its expiry.** Nothing stops a build that outlives
+`IMAGE_BUILD_TTL_MINUTES`; if no `--reap` ran meanwhile, it saves its image as
+usual. If a reap destroyed its VM, another build may have been given the same
+VMID, so the build checks the run's tag on the node, in the same remote command,
+before each step that changes the VM after the clone: its settings, the start,
+the guest key, the shutdown (or stop), the rename and
+`qm template`. A VM that is gone or not this run's is left alone, and the
+build fails (exit 1) with nothing saved or logged. Raise
+`IMAGE_BUILD_TTL_MINUTES` for a build that takes longer than 4 hours.
+
+**The VMID lock.** Each of those steps and each node-side destroy (a cleanup's
+or a reap's, from any build host) runs under `flock` on
+`/run/lock/image-build-<vmid>.lock` on `PVE_NODE`, so a reap cannot run inside
+a build step. One waits up to 10 minutes for the other, then fails and changes
+nothing. The lock files are empty; leave them in place. Builder versions
+without this lock do not take part in it, so do not mix versions on one
+cluster. A `qm` command an operator types does not take it either.
+
+**When `qm template` or `qm destroy` hangs on the node.** The command that
+holds the lock has no time limit: stopped halfway, either one can leave a VM
+that is neither whole nor gone. A storage that does not answer is the usual
+reason. What you see:
+
+- the build whose command it is prints nothing more after `seal (KEEP_SSH=...)`
+  when its save hangs; its cleanup prints `ERROR: the destroy did not finish
+  within 900s and was killed` when its destroy hangs, and only the builder's
+  side was killed: the command goes on at the node. A `--reap` just stops
+  printing;
+- any other step or destroy for that VMID fails after 10 minutes with
+  `another build step or destroy held /run/lock/image-build-<vmid>.lock`.
+
+Find the holder on `PVE_NODE`, then what it runs:
+
+```
+lslocks -o COMMAND,PID,PATH | grep image-build-<vmid>
+ps -e -o pid,etime,stat,args --forest | grep -A 4 '^ *<pid> '
+```
+
+Then repair what it waits for (`pvesm status` and the kernel log name a
+storage that hangs). The command finishes by itself, and the lock is free
+again. Do not kill it, do not kill the `flock` above it (the command would go
+on without the lock), and do not delete the lock file (the next step would lock
+a new one and run at the same time). If the storage cannot be repaired without
+a restart of the node, restart it; that clears the lock. Afterwards read
+`qm config <vmid>`: remove a template by hand, as below; a VM that still
+carries the build tags goes with `--reap proxmox` once it has expired; one
+that shows a `lock:` line needs `qm unlock <vmid>` first.
+
+**SSH to the nodes.** Every call gives up connecting after 10 seconds, and
+ends when the node has not answered for 2 minutes. A long command that prints
+nothing (a clone, a dump) is not cut.
+
 The clone command itself writes the build tags. While a clone is still
 running the new guest may not carry them yet (Proxmox holds it locked, as
 `lock: clone`); a destroy that finds no tag refuses, so an interrupted clone
@@ -740,7 +805,13 @@ checked again between `qm stop` and `qm destroy`. Any other guest at that
 VMID is reported and left alone; the error names the VMID and the marker, so
 a VM the run could not destroy (a lost connection, say) can be identified
 and removed by hand. The snippet is deleted on every exit; if the node cannot
-confirm it is gone, the run exits non-zero with an error naming its path.
+confirm it is gone, the run exits non-zero with an error naming its path. Its
+name carries the run's `<time>-<random>` too, so two runs for one release and
+date never write or delete the same file. A run stopped with `kill -9` leaves
+its snippet and its VM; delete both by hand.
+
+Before `qm template`, the run reads the VM's config back and stops if a
+cloud-init drive or an unused volume is left, or if the config cannot be read.
 
 **Rebuilding for a new point release.** Ubuntu publishes a new dated image
 for each point release and between them for security updates. To move a
@@ -846,8 +917,11 @@ Options: `--os` (default `ws2022`), `--iso` (default
 the ISOs sit on another storage), `--iso-store` (a storage with the `iso`
 content type for the run's own answer-file ISO, default `local`), `--vmid`,
 `--date`, `--disk` (default `40G`) and `--skip-updates`. VMID choice, the
-16 GiB memory floor, the construction marker and the cleanup on failure
-work as for the Linux base.
+16 GiB memory floor, the construction marker, the per-run name of the answer
+ISO, the last config read (here for CD drives) and the cleanup on failure
+work as for the Linux base. The answer ISO holds the install password, so
+delete one left by a run stopped with `kill -9`
+(`base-<os>-<date>-<time>-<random>-answer.iso`).
 
 **`--os`.** The release selects four things, and nothing else changes:
 
@@ -860,8 +934,8 @@ work as for the Linux base.
 The image name is the evaluation ISO's `install.wim` name for Standard with
 Desktop Experience; each of the three evaluation ISOs holds Standard and
 Datacenter, Core and Desktop Experience. `--os ws2022` prints and does
-exactly what the script did before `--os` existed (a test holds its dry run
-to a recorded copy).
+exactly what the script did before `--os` existed, except for the names of
+the run's own files (a test holds its dry run to a recorded copy).
 
 Windows Server 2016 differs in three ways that matter here, and the base
 closes each:
@@ -967,14 +1041,18 @@ then copy it to the replica node with `sync_template.sh`.
 
 The build runs one instance from the newest available AMI matching `BASE_AWS`,
 in `AWS_BUILD_SUBNET_ID`, with a public IPv4 address, IMDSv2 required, and a
-`DISK_GB` (or `AWS_DISK_GB`) gp3 root volume that is deleted on termination. The key goes in as
+`DISK_GB` (or `AWS_DISK_GB`) gp3 root volume. Every EBS volume of the build
+instance is deleted on termination: the root, and any other volume the base AMI
+maps, whatever the AMI says. The image keeps those other volumes with the base
+AMI's own setting. The
+builder never looks for volumes to delete. The key goes in as
 user data: on Linux, cloud-init creates `builder` with passwordless sudo and the
 key; on Windows, EC2Launch runs a script that installs OpenSSH Server, writes
 `administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. The image
 is made with `create-image`, which reboots the instance, and is waited on
 until it is `available`.
 
-The instance and its root volume carry the two build tags. The AMI and its
+The instance and its volumes carry the two build tags. The AMI and its
 snapshots carry `image-build-recipe` and `image-build-commit`.
 `--reap aws` scans `AWS_BUILD_REGION` only. `templates.yaml` gets
 `aws: {image_id, instance_type, disk_gb}`.

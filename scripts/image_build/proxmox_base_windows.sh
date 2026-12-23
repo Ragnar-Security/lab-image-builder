@@ -77,8 +77,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=proxmox_base_common.sh
 source "$SCRIPT_DIR/proxmox_base_common.sh"
-# Hashing an ISO or rebooting the guest can be silent for many minutes.
-SSH_OPTS+=(-o ServerAliveInterval=30)
 FILES_DIR="$SCRIPT_DIR/windows_base"
 # Copied onto the run's ISO; autounattend.xml is generated from its .in.
 GUEST_FILES=(firstlogon.ps1 step.ps1 prepare.ps1 windows_update.ps1 cleanup.ps1 finalize.ps1
@@ -146,7 +144,8 @@ for f in autounattend.xml.in "${GUEST_FILES[@]}"; do
 done
 
 NAME="base-$OS_ID-$DATE"
-GEN_ISO_FILE="$NAME-answer.iso"
+name_run
+GEN_ISO_FILE="$RUN_NAME-answer.iso"
 GEN_ISO="$ISO_STORE:iso/$GEN_ISO_FILE"
 
 # --- guest layer (through the QEMU guest agent, as SYSTEM) ------------------
@@ -282,9 +281,6 @@ pve test -f "$iso_path" || die "installation ISO $iso_path not found on $PVE_NOD
 pve test -f "$virtio_path" || die "virtio-win ISO $virtio_path not found on $PVE_NODE"
 gen_iso_path="$(pve pvesm path "$GEN_ISO")" || die "storage $ISO_STORE has no iso content type"
 pve test -d "$(dirname "$gen_iso_path")" || die "ISO directory $(dirname "$gen_iso_path") does not exist on $PVE_NODE"
-if pve test -e "$gen_iso_path"; then
-    die "$gen_iso_path already exists; remove it or pick another --date"
-fi
 pve sh -c 'command -v genisoimage' >/dev/null || die "genisoimage is not installed on $PVE_NODE"
 say "hashing $iso_path (a few minutes over NFS)"
 iso_sha="$(pve sha256sum "$iso_path" | cut -d' ' -f1)"
@@ -333,7 +329,7 @@ answer_file "$INSTALL_PASSWORD" | py 'import sys, xml.dom.minidom; xml.dom.minid
 # --- cleanup ---------------------------------------------------------------
 # Delete the run's ISO (and its staging directory); the state is cleared only
 # once the node confirms both are gone.
-stage_dir="/tmp/$NAME-answer.$$"
+stage_dir="/tmp/$RUN_NAME-answer"
 remove_run_file() {
     say "+ rm -rf $stage_dir $gen_iso_path"
     if [ "$(pve sh -c "rm -rf -- $(q "$stage_dir") $(q "$gen_iso_path") && if [ -e $(q "$gen_iso_path") ] || [ -e $(q "$stage_dir") ]; then echo present; else echo absent; fi")" = absent ]; then
@@ -351,7 +347,7 @@ arm_cleanup
 say "  marker:    $RUN_TAG (in the description until the VM is a template)"
 START=$SECONDS
 if [ "$APPLY" -eq 1 ]; then
-    # The paths were checked absent above: what is there from now on is ours.
+    # Both paths carry this run's name: what is there is ours.
     RUN_FILE_ARMED=1
     say "+ write $gen_iso_path (autounattend.xml, BASEBUILD.TAG, ${GUEST_FILES[*]})"
     pve mkdir -m 700 "$stage_dir"
@@ -470,9 +466,7 @@ fi
 run qm set "$VMID" --delete ide0,ide2,ide3
 run qm set "$VMID" --memory "$TEMPLATE_MEMORY" --cores "$TEMPLATE_CORES" --boot order=scsi0
 if [ "$APPLY" -eq 1 ]; then
-    if pve qm config "$VMID" | grep -E '^(ide[0-9]|sata[0-9]|unused[0-9]*):'; then
-        die "VM $VMID still has a CD drive or an unused volume (above)"
-    fi
+    require_config_without '^(ide[0-9]|sata[0-9]|unused[0-9]*):' "a CD drive or an unused volume"
 fi
 run qm template "$VMID"
 # A template is finished: from here a failure is reported, never destroyed.

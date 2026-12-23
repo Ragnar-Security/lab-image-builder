@@ -117,6 +117,20 @@ template to the replica node. This is a copy of the same script in
 Ragnar-Lab-Playground, which keeps its own for operators who sync templates by
 hand. A change to one must be made to the other.
 
+Each run dumps the template into a directory of its own on both nodes,
+`/var/lib/vz/dump/sync-template-<vmid>-<random>`, and removes only that. No
+run looks into another's directory, which may still be in use. A `kill -9` or
+a lost node can leave one: delete it by hand once its run is over.
+
+- **Run by a program** (stdin is not a terminal, as in a build), it never asks
+  and never uses a backup that is already there, and it removes its own
+  directory on every exit.
+- **Run by hand**, it offers a backup of the same VMID it finds in
+  `/var/lib/vz/dump` itself, first on the target node, then on the source
+  node. A backup it did not make is kept; delete it when you no longer need
+  it. If the run fails, it moves its own backup there if that is complete, and
+  the next run offers it.
+
 ## Tests
 
 The tests run every backend against fake CLIs; they reach no host or cloud.
@@ -127,8 +141,8 @@ pip install pytest==9.0.3
 python -m pytest
 ```
 
-They need Linux (or another POSIX system) with bash, git, tar, pgrep and
-python3. A few tests in `tests/test_image_build_powershell.py` need native
+They need Linux (or another POSIX system) with bash, git, tar, pgrep, flock
+and python3. A few tests in `tests/test_image_build_powershell.py` need native
 Windows APIs (SDDL parsing and NTFS ACLs) and are skipped elsewhere; CI runs
 that file on Windows in its own job. The test that checks the pinned
 Win32-OpenSSH download against the published release runs only with

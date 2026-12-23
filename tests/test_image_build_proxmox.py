@@ -11,10 +11,15 @@ The VMID block is the point of most of these tests: build VMs only in
 import base64
 import json
 import os
+import pty
 import re
 import shlex
+import signal
 import subprocess
+import time
 from pathlib import Path
+
+import pytest
 
 from tests.test_image_build import ROOT, IMAGE_BUILD, _build, _build_env, _build_log
 
@@ -34,7 +39,7 @@ PVE_CONFIG = (
 BASE_VMID = 8100
 EXPIRED = "image-build=ib-202601010000-abcd image-build-expires=202601010400"
 UNEXPIRED = "image-build=ib-209912310000-abcd image-build-expires=209912312359"
-NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls", "du", "rm")
+NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls", "du", "rm", "mkdir", "mv", "flock")
 
 # One program, three roles by the name it runs as:
 #   ssh   root@<host in FAKE_PVE_HOSTS> runs the command line in sh, as a node
@@ -43,10 +48,43 @@ NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls",
 #         succeeds, and FAKE_SSH_FAIL_ON fails one, as in the core's fake.
 #   <tool> a node tool on node $FAKE_PVE_NODE: logged to $PVE_LOG as
 #         "<node>\t<command>" and acted on in $PVE_STATE.
+# flock runs the real one, on a lock file next to $PVE_STATE instead of the
+# node's. Each qm call that changes a build VM logs whether that VM's lock was
+# held to $PVE_LOG.locks.
+# FAKE_PVE_TAKEOVER="<when>|<guest JSON>": VMID 8000 changes hands (a guest of
+# null: it is destroyed) when a command for the build VM contains <when>, or
+# once `qm <when>` that made or changed 8000 is done.
+# FAKE_PVE_SCP=fail|hang: the transfer stops with only part of the file there.
 FAKE_PVE = r'''#!/usr/bin/env python3
-import fnmatch, json, os, shlex, subprocess, sys
+import fnmatch, json, os, shlex, shutil, subprocess, sys
 
 prog, argv = os.path.basename(sys.argv[0]), sys.argv[1:]
+
+
+def real(name):
+    nodebin = os.environ["FAKE_PVE_NODEBIN"]
+    path = os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != nodebin)
+    return shutil.which(name, path=path)
+
+
+def lock_file(vmid):
+    return "%s.image-build-%s.lock" % (os.environ["PVE_STATE"], vmid)
+
+
+def log_lock(sub, vmid):
+    held = subprocess.run([real("flock"), "-n", lock_file(vmid), "true"]).returncode == 1
+    with open(os.environ["PVE_LOG"] + ".locks", "a") as f:
+        f.write("%s %s %s\n" % (sub, vmid, "held" if held else "free"))
+
+
+def takeover(when, state):
+    event, _, guest = os.environ.get("FAKE_PVE_TAKEOVER", "").partition("|")
+    if event and event in when:
+        state["guests"].pop("8000", None)
+        if json.loads(guest):
+            state["guests"]["8000"] = json.loads(guest)
+
+
 if prog == "ssh":
     with open(os.environ["CALL_LOG"], "a") as f:
         f.write("ssh " + " ".join(argv) + "\n")
@@ -64,12 +102,25 @@ if prog == "ssh":
         # A build VM: it never reboots here, so its boot ID is constant.
         if "boot_id" in cmd or "StartTime" in cmd:
             print("boot-1")
+        with open(os.environ["PVE_STATE"]) as f:
+            state = json.load(f)
+        takeover(cmd, state)
+        with open(os.environ["PVE_STATE"], "w") as f:
+            json.dump(state, f)
         sys.exit(0)
     with open(os.environ["PVE_LOG"] + ".remote", "a") as f:
         f.write(nodes[host] + "\t" + cmd + "\0")
     env = dict(os.environ, FAKE_PVE_NODE=nodes[host],
                PATH=os.environ["FAKE_PVE_NODEBIN"] + ":" + os.environ["PATH"])
     sys.exit(subprocess.run(["sh", "-c", cmd], env=env, stdin=subprocess.DEVNULL).returncode)
+
+if prog == "flock":
+    # Not the script it runs, which spans lines; its commands are logged.
+    at = argv.index("sh") - 1
+    with open(os.environ["PVE_LOG"], "a") as f:
+        f.write(os.environ["FAKE_PVE_NODE"] + "\t" + shlex.join(["flock"] + argv[:at + 1]) + "\n")
+    vmid = argv[at][len("/run/lock/image-build-"):-len(".lock")]
+    os.execv(real("flock"), ["flock"] + argv[:at] + [lock_file(vmid)] + argv[at + 1:])
 
 node, w = os.environ["FAKE_PVE_NODE"], [prog] + argv
 with open(os.environ["PVE_LOG"], "a") as f:
@@ -124,7 +175,7 @@ vanished = os.environ.get("FAKE_PVE_VANISHED", "")
 if prog == "ls":
     shown = []
     if w[1] == "-t":
-        shown = [d for d in dumps if fnmatch.fnmatch(d, w[2])][-1:]
+        shown = [d for d in reversed(dumps) if any(fnmatch.fnmatch(d, p) for p in w[2:])]
     elif w[1:] == ["-d", "/etc/pve/nodes"]:
         # FAKE_PVE_CLUSTERFS_DOWN: pmxcfs is not mounted.
         shown = [] if os.environ.get("FAKE_PVE_CLUSTERFS_DOWN") else ["/etc/pve/nodes"]
@@ -138,7 +189,15 @@ if prog == "ls":
     done(0 if shown else 2)
 elif prog == "du":
     print("1.0G\t" + w[-1])
-elif prog in ("rm", "pvesm"):
+elif prog == "mv":
+    # mv [-n] <file or pattern> <file or directory/>
+    source, dest = w[-2:]
+    for i, d in enumerate(dumps):
+        if fnmatch.fnmatch(d, source):
+            dumps[i] = dest + os.path.basename(d) if dest.endswith("/") else dest
+elif prog == "rm":
+    dumps[:] = [d for d in dumps if not any(d == p or d.startswith(p + "/") for p in w[2:])]
+elif prog in ("pvesm", "mkdir"):
     pass
 elif prog == "pct":
     refuse("no container " + w[2])
@@ -164,16 +223,28 @@ elif prog == "pvesh":
         refuse("unexpected: " + shlex.join(w))
 elif prog == "vzdump":
     local_vm(w[1])
-    dumps.append("/var/lib/vz/dump/vzdump-qemu-" + w[1] + "-2026_11_08-00_00_00.vma.zst")
+    dumps.append(opts(w[2:])["dumpdir"] + "/vzdump-qemu-" + w[1] + "-2026_11_08-00_00_00.vma.zst")
 elif prog == "scp":
-    dest_host, _, dest_path = w[2].partition(":")
+    dest_host, _, dest_path = w[-1].partition(":")
     state["dumps"].setdefault(nodes[dest_host.split("@")[1]], []).append(dest_path)
+    if os.environ.get("FAKE_PVE_SCP") == "fail":
+        refuse("scp: lost connection")
+    if os.environ.get("FAKE_PVE_SCP") == "hang":
+        with open(path, "w") as f:
+            json.dump(state, f)
+        open(os.environ["PVE_LOG"] + ".hung", "w").close()
+        os.execv("/bin/sleep", ["sleep", "30"])
 elif prog == "qmrestore":
     if w[1] not in dumps:
         refuse("qmrestore: no dump " + w[1])
+    if os.environ.get("FAKE_PVE_RESTORE_FAIL"):
+        refuse("qmrestore: storage is full")
+    if os.environ.get("FAKE_PVE_RESTORE_HANG"):
+        open(os.environ["PVE_LOG"] + ".hung", "w").close()
+        os.execv("/bin/sleep", ["sleep", "30"])
     if w[2] in guests:
         refuse("qmrestore: VMID " + w[2] + " exists")
-    source = w[1].split("-")[2]
+    source = os.path.basename(w[1]).split("-")[2]
     guests[w[2]] = dict(guests[source], node=node, status="stopped",
                         storage=opts(w[3:]).get("storage"))
 elif prog == "qm":
@@ -189,6 +260,7 @@ elif prog == "qm":
                 {"name": "eth0", "ip-addresses": [{"ip-address-type": "ipv6", "ip-address": "fe80::1"},
                                                   {"ip-address-type": "ipv4", "ip-address": "192.0.2.10"}]}]))
         elif w[2] == "exec":
+            log_lock("exec", vmid)
             print(json.dumps({"exitcode": int(os.environ.get("FAKE_PVE_EXEC_EXITCODE", "0")),
                               "exited": 1, "out-data": ""}))
         else:
@@ -200,6 +272,9 @@ elif prog == "qm":
         print(os.environ["FAKE_PVE_QM_CONFIG_ERROR"], file=sys.stderr)
         done(255)
     g = local_vm(vmid)
+    # A new description is written only to a finished template.
+    if sub in ("start", "shutdown", "stop", "template", "destroy") or (sub == "set" and "--description" not in w):
+        log_lock(sub, vmid)
     if sub == "clone":
         new = w[3]
         if new in guests:
@@ -242,6 +317,8 @@ elif prog == "qm":
         print("status: " + g["status"])
     else:
         refuse("unexpected: " + shlex.join(w))
+    if sub == "clone" or (vmid == "8000" and sub in ("set", "start", "shutdown", "template")):
+        takeover(" ".join(w[1:]), state)
 else:
     refuse("unexpected: " + shlex.join(w))
 done()
@@ -571,8 +648,9 @@ def test_proxmox_save_replicates_to_plus_500(tmp_path):
     assert image_id == "pve:8000,pve2:8500"
     assert _yaml(result) == "template_locations: {pve: 8000, pve2: 8500}"
     pve2 = _pve_cmds(tmp_path, "pve2")
-    assert ("qmrestore /var/lib/vz/dump/vzdump-qemu-8000-2026_11_08-00_00_00.vma.zst 8500 "
-            "--storage replica-store") in pve2, pve2
+    restores = [c for c in pve2 if c.startswith("qmrestore ")]
+    assert len(restores) == 1 and restores[0].endswith(
+        "/vzdump-qemu-8000-2026_11_08-00_00_00.vma.zst 8500 --storage replica-store"), pve2
     assert not any("/cluster/nextid" in c for c in _pve_cmds(tmp_path))
     # The build VM became the template: the core destroys nothing.
     assert _destroys(tmp_path) == []
@@ -620,6 +698,84 @@ def test_proxmox_template_reported_failure_keeps_template(tmp_path):
     assert "8000" in result.stderr
     assert _destroys(tmp_path / "nottemplate") == ["qm stop 8000", "qm destroy 8000 --purge 1"]
     assert "8000" not in _state(tmp_path / "nottemplate")
+
+
+# Another run's build VM, on the VMID this run's VM had.
+OTHER_RUN = _guest("pve", "ib-209912310000-abcd", status="running", description=UNEXPIRED)
+# The image that run went on to publish.
+OTHER_IMAGE = _guest("pve", "docker-host-abc1234-209912310000", template=1,
+                     description="image=docker-host-abc1234-209912310000")
+
+
+@pytest.mark.parametrize("when", ["seal_linux.sh", "shutdown 8000", "set 8000 --name"],
+                         ids=["before-shutdown", "before-rename", "before-template"])
+@pytest.mark.parametrize("now", [OTHER_RUN, OTHER_IMAGE, None], ids=["other-run", "other-image", "gone"])
+def test_proxmox_save_never_touches_a_vmid_that_changed_hands(tmp_path, when, now):
+    # Past the build's expiry a reap destroyed its VM, and another build may
+    # have taken the VMID since. Whatever holds it now must come through
+    # unchanged, and nothing is published under this build's name.
+    env, recipe = _pve_env(tmp_path, _cluster())
+    env["FAKE_PVE_TAKEOVER"] = f"{when}|{json.dumps(now)}"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert _state(tmp_path).get("8000") == now, result.stderr
+    assert "not changed" in result.stderr, result.stderr
+    # No advice to delete what may be another build's image.
+    assert "qm destroy" not in result.stderr, result.stderr
+    assert result.stdout == "" and not _build_log(tmp_path).exists()
+    assert not any(c.startswith("vzdump") for c in _pve_cmds(tmp_path))
+
+
+@pytest.mark.parametrize("when", ["clone 8100 8000", "set 8000 --memory", "start 8000"],
+                         ids=["before-configure", "before-start", "before-guest-key"])
+def test_proxmox_start_never_touches_a_vmid_that_changed_hands(tmp_path, when):
+    # The same before the first SSH: a build that stalled past its expiry must
+    # not configure or start another build's VM, nor put its key into it.
+    env, recipe = _pve_env(tmp_path, _cluster())
+    env["FAKE_PVE_TAKEOVER"] = f"{when}|{json.dumps(OTHER_RUN)}"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert "VM 8000 is not tagged image-build=" in result.stderr and "not changed" in result.stderr, result.stderr
+    assert _state(tmp_path)["8000"] == OTHER_RUN
+    pve = _pve_cmds(tmp_path, "pve")
+    taken = next(i for i, c in enumerate(pve) if c.startswith(f"qm {when}"))
+    assert [c for c in pve[taken + 1:] if re.match(r"qm (set|start|stop|destroy|guest exec) 8000", c)] == []
+
+
+def test_proxmox_node_ssh_is_bounded(tmp_path):
+    # A node that cannot be reached, or stops answering, ends the call: the
+    # backend's own calls and the copy to the replica node alike.
+    env, recipe = _pve_env(tmp_path, _cluster())
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 0, result.stderr
+    # Not the build VM's, which name the node only as their jump host.
+    calls = [c for c in _ssh_calls(tmp_path) if " -J " not in c]
+    assert any("root@pve2-host.invalid" in c for c in calls)
+    for option in ("BatchMode=yes", "ConnectTimeout=", "ServerAliveInterval=", "ServerAliveCountMax="):
+        assert [c for c in calls if f"-o {option}" not in c] == [], option
+
+
+def test_proxmox_save_and_destroy_steps_hold_the_vmid_lock(tmp_path):
+    # Every change a build, a cleanup or a reap makes to a VM is made with that
+    # VMID's lock held on the node, so none can run inside another.
+    start = ["set 8000 held", "start 8000 held", "exec 8000 held"]
+
+    def changes(sub, env, *args):
+        _build(env, *args)
+        return (tmp_path / sub / "pve.log.locks").read_text().splitlines()
+
+    env, recipe = _pve_env(tmp_path / "save", _cluster())
+    env["FAKE_PVE_SHUTDOWN_FAIL"] = "1"
+    # 8500 is the replica, which sync_template.sh makes on the other node.
+    assert [c for c in changes("save", env, recipe, "proxmox") if " 8000 " in c] == start + [
+        "shutdown 8000 held", "stop 8000 held", "set 8000 held", "template 8000 held"]
+
+    env, recipe = _pve_env(tmp_path / "cleanup", _cluster())
+    env["FAKE_SSH_FAIL_ON"] = "verify.sh"
+    assert changes("cleanup", env, recipe, "proxmox") == start + ["stop 8000 held", "destroy 8000 held"]
+
+    env, _recipe = _pve_env(tmp_path / "reap", _cluster(**{"8003": _guest("pve", "x", description=EXPIRED)}))
+    assert changes("reap", env, "--reap", "proxmox") == ["stop 8003 held", "destroy 8003 held"]
 
 
 def test_proxmox_leftovers_only_tagged_expired(tmp_path):
@@ -796,7 +952,8 @@ def test_proxmox_dry_run_touches_nothing(tmp_path):
     assert result.returncode == 0, result.stderr
     assert _pve_cmds(tmp_path) == []
     assert _ssh_calls(tmp_path) == []
-    for printed in ("DRY-RUN: _pve_base_disk_gb ", "DRY-RUN: pve qm clone ", "DRY-RUN: pve qm template 8000",
+    for printed in ("DRY-RUN: _pve_base_disk_gb ", "DRY-RUN: pve qm clone ",
+                    "/run/lock/image-build-8000.lock sh -c ", "v=8000\n", "check\nqm template $v\n",
                     f"DRY-RUN: bash {ROOT / 'scripts' / 'sync_template.sh'} pve-host.invalid 8000 "
                     "pve2-host.invalid replica-store 8500"):
         assert printed in result.stderr, printed
@@ -907,8 +1064,8 @@ def test_sync_template_fixed_target_vmid(tmp_path):
         assert result.returncode == 0, result.stdout + result.stderr
         assert not any("/cluster/nextid" in c for c in pve2), pve2
         restores = [c for c in pve2 if c.startswith("qmrestore ")]
-        assert restores == ["qmrestore /var/lib/vz/dump/vzdump-qemu-8002-2026_11_08-00_00_00.vma.zst "
-                            f"{vmid} --storage replica-store"], pve2
+        assert len(restores) == 1 and restores[0].endswith(
+            f"/vzdump-qemu-8002-2026_11_08-00_00_00.vma.zst {vmid} --storage replica-store"), pve2
         assert f"pve2-host.invalid: {vmid}" in result.stdout
         assert _state(tmp_path / vmid)[vmid]["template"] == 1
 
@@ -932,3 +1089,142 @@ def test_sync_template_fixed_target_vmid(tmp_path):
     assert result.returncode == 1, result.stdout
     assert "already in use" in result.stdout
     assert not any(c.startswith(("vzdump", "qmrestore")) for c in _pve_cmds(tmp_path / "used"))
+
+
+# A dump of 8002 that another run left behind: in the shared dump directory,
+# where a run by hand that failed puts it, or in that run's own, where only a
+# killed run leaves one.
+LEFTOVERS = ("/var/lib/vz/dump/vzdump-qemu-8002-2026_01_01-00_00_00.vma.zst",
+             "/var/lib/vz/dump/sync-template-8002-0123456789abcdef/vzdump-qemu-8002-2026_01_01-00_00_00.vma.zst")
+
+
+def _sync_env(tmp_path: Path, dumps: dict, **extra_env) -> dict:
+    env = _fake_pve(tmp_path, dict(os.environ), {"8002": _guest("pve", "tmpl", template=1)})
+    state = json.loads((tmp_path / "pve-state.json").read_text())
+    (tmp_path / "pve-state.json").write_text(json.dumps(dict(state, dumps=dumps)))
+    env.update(extra_env)
+    return env
+
+
+def _dumps(tmp_path: Path) -> dict:
+    """The dumps on each node now."""
+    dumps = json.loads((tmp_path / "pve-state.json").read_text())["dumps"]
+    return {node: found for node, found in dumps.items() if found}
+
+
+@pytest.mark.parametrize("leftover", LEFTOVERS, ids=["shared-dir", "run-dir"])
+def test_sync_template_automated_ignores_a_leftover_backup(tmp_path, leftover):
+    # The image builder runs it with stdin closed. A dump left by an
+    # interrupted copy, on either node, neither stops it nor is used or
+    # deleted; its own dumps are gone.
+    left = {"pve": [leftover], "pve2": [leftover]}
+    env = _sync_env(tmp_path, left)
+    result = subprocess.run(["bash", str(SYNC), *SYNC_ARGS, "8502"], env=env, capture_output=True, text=True,
+                            timeout=60, stdin=subprocess.DEVNULL)
+    assert result.returncode == 0, result.stdout + result.stderr
+    restores = [c for c in _pve_cmds(tmp_path, "pve2") if c.startswith("qmrestore ")]
+    assert len(restores) == 1 and leftover not in restores[0], restores
+    assert _state(tmp_path)["8502"]["template"] == 1
+    assert _dumps(tmp_path) == left
+
+
+def test_sync_template_automated_removes_its_backup_when_it_fails(tmp_path):
+    left = {"pve": [LEFTOVERS[0]], "pve2": [LEFTOVERS[0]]}
+    env = _sync_env(tmp_path / "fails", left, FAKE_PVE_RESTORE_FAIL="1")
+    result = subprocess.run(["bash", str(SYNC), *SYNC_ARGS, "8502"], env=env, capture_output=True, text=True,
+                            timeout=60, stdin=subprocess.DEVNULL)
+    assert result.returncode == 255, result.stdout + result.stderr
+    assert _dumps(tmp_path / "fails") == left
+
+    # The same when the build is stopped during the copy.
+    env = _sync_env(tmp_path / "stopped", left, FAKE_PVE_RESTORE_HANG="1")
+    proc = subprocess.Popen(["bash", str(SYNC), *SYNC_ARGS, "8502"], env=env, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        deadline = time.time() + 30
+        while not (tmp_path / "stopped" / "pve.log.hung").exists():
+            assert proc.poll() is None and time.time() < deadline, "qmrestore never ran"
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGTERM)
+        assert proc.wait(timeout=20) == 143
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    assert _dumps(tmp_path / "stopped") == left
+
+
+def _sync_by_hand(env: dict, answers: str):
+    """Run the copy with a terminal as stdin, on which `answers` are typed."""
+    master, slave = pty.openpty()
+    try:
+        os.write(master, answers.encode())
+        return subprocess.run(["bash", str(SYNC), *SYNC_ARGS, "8502"], env=env, capture_output=True, text=True,
+                              timeout=60, stdin=slave)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+@pytest.mark.parametrize("node", ["pve", "pve2"], ids=["source", "target"])
+def test_sync_template_by_hand_reuses_a_backup_and_keeps_it(tmp_path, node):
+    left = {node: [LEFTOVERS[0]]}
+    result = _sync_by_hand(_sync_env(tmp_path, left), "y\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Sync Complete!" in result.stdout
+    assert not any(c.startswith("vzdump") for c in _pve_cmds(tmp_path))
+    assert _state(tmp_path)["8502"]["template"] == 1
+    assert _dumps(tmp_path) == left
+
+
+@pytest.mark.parametrize("hang", ["FAKE_PVE_SCP", "FAKE_PVE_RESTORE_HANG"], ids=["transfer", "restore"])
+def test_sync_template_by_hand_never_offers_a_running_copys_backup(tmp_path, hang):
+    # An automated copy of the same template is under way: its backup on the
+    # target node is still growing, or is complete and about to be removed.
+    env = _sync_env(tmp_path, {})
+    proc = subprocess.Popen(["bash", str(SYNC), *SYNC_ARGS, "8501"], env=dict(env, **{hang: "hang"}),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        deadline = time.time() + 30
+        while not (tmp_path / "pve.log.hung").exists():
+            assert proc.poll() is None and time.time() < deadline, "the copy never got there"
+            time.sleep(0.05)
+        running = _dumps(tmp_path)
+        assert len(running["pve2"]) == 1, running
+        # Any backup it offered would be accepted.
+        result = _sync_by_hand(env, "y\n")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Found existing backup" not in result.stdout, result.stdout
+        assert sum(c.startswith("vzdump") for c in _pve_cmds(tmp_path)) == 2
+        assert _dumps(tmp_path) == running
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
+def test_sync_template_by_hand_leaves_only_complete_backups_to_the_next_run(tmp_path):
+    shared = "/var/lib/vz/dump/vzdump-qemu-8002-2026_11_08-00_00_00.vma.zst"
+    # The transfer is cut: the source's backup is complete, the target's not.
+    env = _sync_env(tmp_path / "transfer", {})
+    result = _sync_by_hand(dict(env, FAKE_PVE_SCP="fail"), "")
+    assert result.returncode != 0
+    assert _dumps(tmp_path / "transfer") == {"pve": [shared]}
+
+    # The restore fails: both are complete, and the next run uses one.
+    env = _sync_env(tmp_path / "restore", {})
+    result = _sync_by_hand(dict(env, FAKE_PVE_RESTORE_FAIL="1"), "")
+    assert result.returncode != 0
+    assert _dumps(tmp_path / "restore") == {"pve": [shared], "pve2": [shared]}
+    result = _sync_by_hand(env, "y\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sum(c.startswith("vzdump") for c in _pve_cmds(tmp_path / "restore")) == 1
+    assert _state(tmp_path / "restore")["8502"]["template"] == 1
+
+
+def test_sync_template_by_hand_declined_backups_are_kept(tmp_path):
+    left = {"pve": [LEFTOVERS[0]], "pve2": [LEFTOVERS[0]]}
+    result = _sync_by_hand(_sync_env(tmp_path, left), "n\nn\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sum(c.startswith("vzdump") for c in _pve_cmds(tmp_path)) == 1
+    assert _dumps(tmp_path) == left

@@ -107,6 +107,28 @@ def test_seal_linux_removes_payload_and_key(tmp_path):
     assert "cloud-init clean --logs" in calls
 
 
+def test_seal_linux_removes_a_standalone_dbus_machine_id(tmp_path):
+    # systemd fills an empty /etc/machine-id from this file.
+    env = _seal_env(tmp_path / "file")
+    dbus = Path(env["SEAL_ROOT"]) / "var/lib/dbus/machine-id"
+    dbus.parent.mkdir(parents=True)
+    dbus.write_text("0123456789abcdef0123456789abcdef\n")
+    result = _seal(tmp_path / "file", env, "no")
+    assert result.returncode == 0, result.stderr
+    assert not dbus.exists()
+
+    # The usual symlink stays, and what it names is only emptied.
+    env = _seal_env(tmp_path / "link")
+    root = Path(env["SEAL_ROOT"])
+    dbus = root / "var/lib/dbus/machine-id"
+    dbus.parent.mkdir(parents=True)
+    dbus.symlink_to("../../../etc/machine-id")
+    result = _seal(tmp_path / "link", env, "no")
+    assert result.returncode == 0, result.stderr
+    assert dbus.is_symlink() and dbus.read_text() == ""
+    assert (root / "etc/machine-id").is_file()
+
+
 def test_seal_linux_ssh_off_includes_socket(tmp_path):
     # Ubuntu >= 22.10: ssh.socket owns port 22, so disabling ssh.service alone
     # leaves sshd reachable. Both units are disabled and masked, and the
@@ -1105,8 +1127,11 @@ def test_signal_during_setup_destroys_once(tmp_path, sig):
 def test_signal_with_log_reader_dead_destroys_once(tmp_path, sig):
     # The signal reached the whole process group: the in-flight setup ssh, and
     # the reader of the builder's stderr (gone before the trap writes a line).
-    rc, calls, _, _ = _signalled_build(tmp_path, [sig], log_reader_dead=True, group=True)
+    rc, calls, _, elapsed = _signalled_build(tmp_path, [sig], log_reader_dead=True, group=True)
     assert rc == SIGNAL_RC[sig]
+    # The ssh is gone already: the trap does not sit out the 20 s it would
+    # give one that ignored the signal.
+    assert elapsed < 10, elapsed
     _assert_destroyed_once(tmp_path, calls)
 
 
@@ -1182,6 +1207,118 @@ def test_hung_destroy_is_killed_and_named(tmp_path):
     assert not (tmp_path / "calls.log.destroyed").exists()
     assert (tmp_path / "calls.log.tmp-at-destroy").read_text() == ""
     assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def _still_running(tmp_path: Path) -> str:
+    """Processes of a build in tmp_path that outlived it (each names the recipe
+    or a fake on its command line)."""
+    time.sleep(1.5)  # A killed watchdog's own `sleep 1` may still end by itself.
+    return subprocess.run(["pgrep", "-af", str(tmp_path)], capture_output=True, text=True).stdout
+
+
+def test_hung_destroy_at_the_end_of_a_build_is_killed_and_named(tmp_path):
+    # No signal and no failure: the build's own last step hangs. It is held
+    # to the trap's bound, tried once more by the trap, and then reported.
+    env, recipe = _build_env(tmp_path)
+    env.update(FAKE_DESTROY_HANG="1", IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS="2")
+    cloud = tmp_path / "bin" / "fake-cloud"
+    cloud.write_text(cloud.read_text() + FAKE_CLOUD_DESTROY)
+    started = time.time()
+    result = _build(env, recipe, "fake")
+    assert time.time() - started < 30
+    assert result.returncode == 1, result.stderr
+    run_id = re.search(r"run (ib-\d{12}-[0-9a-f]{16})", result.stderr).group(1)
+    assert f"Destroy it by hand: fake build VM vm-{run_id}" in result.stderr, result.stderr
+    assert re.search(r"FAILED during destroy build VM \(exit 1\), after image img-\S+ was saved and logged",
+                     result.stderr), result.stderr
+    assert _still_running(tmp_path) == ""
+
+
+def test_signal_during_the_last_destroy_still_destroys(tmp_path):
+    # The signal arrives while the build's own last step runs, under its
+    # watchdog: the trap finishes the destroy, and no watchdog outlives the
+    # build to kill whatever has its target's PID by then.
+    env, recipe = _build_env(tmp_path)
+    env["FAKE_DESTROY_SLEEP"] = "2"
+    cloud = tmp_path / "bin" / "fake-cloud"
+    cloud.write_text(cloud.read_text() + FAKE_CLOUD_DESTROY)
+    proc = subprocess.Popen(["bash", str(BUILD), str(recipe), "fake"], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        _wait_for(Path(env["CALL_LOG"] + ".destroying").exists, proc, "the destroy started")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=30) == 143
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+    assert (tmp_path / "calls.log.destroyed").exists(), "no destroy ran to the end"
+    assert _still_running(tmp_path) == ""
+
+
+# Sourced by the first of two builds (BASH_ENV): it stops between finding the
+# build log missing and writing its header, until $LOG_GO exists.
+PAUSE_AT_NEW_LOG = r'''
+[() {
+  builtin [ "$@" || return $?
+  if builtin [ "$1 $2" = "! -s" ]; then
+    : > "$LOG_PAUSED"
+    until builtin [ -e "$LOG_GO" ]; do PATH=/usr/bin:/bin command sleep 0.05; done
+  fi
+}
+'''
+
+
+def test_concurrent_first_builds_both_get_a_log_row(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    paused, go = tmp_path / "paused", tmp_path / "go"
+    hook = tmp_path / "pause.sh"
+    hook.write_text(PAUSE_AT_NEW_LOG)
+    command = ["bash", str(BUILD), str(recipe), "fake"]
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    first = subprocess.Popen(command, env=dict(env, BASH_ENV=str(hook), LOG_PAUSED=str(paused), LOG_GO=str(go)),
+                             start_new_session=True, **quiet)
+    second = None
+    try:
+        _wait_for(paused.exists, first, "the first build found no log")
+        second = subprocess.Popen(command, env=env, start_new_session=True, **quiet)
+        try:
+            second.wait(timeout=4)  # Or it waits for the first build's row.
+        except subprocess.TimeoutExpired:
+            pass
+        go.touch()
+        assert (first.wait(timeout=30), second.wait(timeout=30)) == (0, 0)
+    finally:
+        for proc in (first, second):
+            if proc and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+    lines = _build_log(tmp_path).read_text().splitlines()
+    assert [line.split("\t")[0] == "date" for line in lines] == [True, False, False], lines
+    # Nothing else is left in the recipe's repo, which must stay clean.
+    assert [p.name for p in _build_log(tmp_path).parent.iterdir()] == ["BUILD-LOG.tsv"]
+
+
+# Sourced by the builder (BASH_ENV): a pause after each KILL. The watchdog
+# kills the hung tool first, so its target ends, and the builder goes on,
+# before the watchdog has finished.
+SLOW_KILL = r'''
+kill() {
+  local rc=0
+  builtin kill "$@" || rc=$?
+  [ "$1" != -KILL ] || PATH=/usr/bin:/bin command sleep 0.5
+  return "$rc"
+}
+'''
+
+
+def test_hung_destroy_is_named_when_its_target_ends_before_the_watchdog(tmp_path):
+    hook = tmp_path / "slow-kill.sh"
+    hook.write_text(SLOW_KILL)
+    rc, _calls_text, stderr, _ = _signalled_build(
+        tmp_path, [signal.SIGTERM], log_reader_dead=False, group=False,
+        env_extra={"FAKE_DESTROY_HANG": "1", "IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS": "2",
+                   "BASH_ENV": str(hook)})
+    assert rc == 143, stderr
+    assert "ERROR: the destroy did not finish within 2s and was killed. Destroy it by hand" in stderr, stderr
 
 
 def test_pgrep_required_before_anything_starts(tmp_path):

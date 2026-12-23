@@ -13,9 +13,13 @@
 # a mutation made, so a dry run has nothing to wait for. Every call names
 # --region and --output; a scalar is read with --query and --output text.
 #
-# The build instance and its root volume carry exactly image-build=<run ID>
-# and image-build-expires=<yyyymmddhhmm UTC>. The image and its snapshots carry
-# image-build-recipe and image-build-commit instead: the product never expires.
+# The build instance and its volumes carry exactly image-build=<run ID> and
+# image-build-expires=<yyyymmddhhmm UTC>. Every EBS volume the launch creates,
+# including any the base AMI maps besides its root, is deleted when the
+# instance is terminated, so no cleanup looks for volumes. The image maps
+# those extra volumes with the base AMI's own setting, not the build's. The
+# image and its snapshots carry image-build-recipe and image-build-commit
+# instead: the product never expires.
 
 # The config keys this backend reads (the core imports only these).
 BACKEND_CONFIG_PREFIX=AWS_
@@ -166,8 +170,12 @@ backend_resolve_base() {
   printf '%s\n' "$id"
 }
 
+# create-image's block device mappings for the base's extra volumes (JSON
+# entries, comma-separated); set by backend_start, empty when it maps none.
+_AWS_IMAGE_MAPPINGS=""
+
 backend_start() {
-  local base="$2" pubkey_file="$3" pubkey root specs user_data iid host
+  local base="$2" pubkey_file="$3" pubkey root volumes device size delete mappings specs user_data iid host
   local key_re='^ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._:-]+)?$'
   [[ "$AWS_INSTANCE_TYPE" =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]] \
     || die "aws: AWS_INSTANCE_TYPE must look like t3.small (got '$AWS_INSTANCE_TYPE')"
@@ -175,9 +183,29 @@ backend_start() {
   [[ "$pubkey" =~ $key_re ]] || die "aws: $pubkey_file is not a one-line OpenSSH public key"
 
   # The root volume is sized on the AMI's own root device name.
-  root="$(query /dev/sda1 aws ec2 describe-images --region "$AWS_BUILD_REGION" \
-    --image-ids "$base" --query 'Images[0].RootDeviceName' --output text)"
+  capture root query /dev/sda1 aws ec2 describe-images --region "$AWS_BUILD_REGION" \
+    --image-ids "$base" --query 'Images[0].RootDeviceName' --output text
   [[ "$root" =~ ^/dev/[a-z0-9]+$ ]] || die "aws: cannot read the root device of $base (got '$root')"
+  mappings="{\"DeviceName\":\"$root\",\"Ebs\":{\"VolumeSize\":${AWS_DISK_GB:-$DISK_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}"
+
+  # An AMI's other volumes keep the AMI's own DeleteOnTermination, false
+  # unless its maker set it, and would outlive the build. An entry that names
+  # an AMI's device overrides that device; its snapshot still comes from the
+  # AMI, so the entry repeats only the size. create-image would copy the
+  # build's setting into the new AMI, whose users may count on the base's, so
+  # the base's is kept for it.
+  _AWS_IMAGE_MAPPINGS=""
+  capture volumes query "$root"$'\t'"${AWS_DISK_GB:-$DISK_GB}"$'\tTrue' \
+    aws ec2 describe-images --region "$AWS_BUILD_REGION" --image-ids "$base" \
+    --query 'Images[0].BlockDeviceMappings[?Ebs].[DeviceName, Ebs.VolumeSize, Ebs.DeleteOnTermination]' --output text
+  while IFS=$'\t' read -r device size delete; do
+    [[ "$device" =~ ^[A-Za-z0-9/._-]+$ && "$size" =~ ^[1-9][0-9]*$ && "$delete" =~ ^(True|False)$ ]] \
+      || die "aws: cannot read the EBS volumes $base maps (got '$volumes')"
+    if [ "$device" != "$root" ]; then
+      mappings+=",{\"DeviceName\":\"$device\",\"Ebs\":{\"VolumeSize\":$size,\"DeleteOnTermination\":true}}"
+      _AWS_IMAGE_MAPPINGS+="${_AWS_IMAGE_MAPPINGS:+,}{\"DeviceName\":\"$device\",\"Ebs\":{\"DeleteOnTermination\":${delete,,}}}"
+    fi
+  done <<< "$volumes"
 
   specs="$(_aws_tag_specs "instance volume" image-build "$RUN_ID" image-build-expires "$BUILD_EXPIRES_UTC")"
   user_data="$(dirname "$pubkey_file")/aws-user-data"
@@ -187,12 +215,13 @@ backend_start() {
   # the CLI's documented single-instance form: it folds all three into the
   # primary network interface (they cannot be combined with
   # --network-interfaces). The client token makes a repeated call a no-op
-  # instead of a second instance.
+  # instead of a second instance. Not `capture`: a signal waits for the reply
+  # (the CLI has its own timeouts), so the instance ID is known to the cleanup.
   iid="$(mutate aws ec2 run-instances --region "$AWS_BUILD_REGION" \
     --image-id "$base" --count 1 --instance-type "$AWS_INSTANCE_TYPE" \
     --subnet-id "$AWS_BUILD_SUBNET_ID" --security-group-ids "$AWS_BUILD_SG_ID" \
     --associate-public-ip-address \
-    --block-device-mappings "[{\"DeviceName\":\"$root\",\"Ebs\":{\"VolumeSize\":${AWS_DISK_GB:-$DISK_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+    --block-device-mappings "[$mappings]" \
     --tag-specifications "$specs" \
     --metadata-options HttpTokens=required,HttpEndpoint=enabled \
     --user-data "file://$user_data" \
@@ -207,8 +236,8 @@ backend_start() {
 
   mutate aws ec2 wait instance-running --region "$AWS_BUILD_REGION" --instance-ids "$iid" \
     --output json >&2
-  host="$(query 192.0.2.10 aws ec2 describe-instances --region "$AWS_BUILD_REGION" \
-    --instance-ids "$iid" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+  capture host query 192.0.2.10 aws ec2 describe-instances --region "$AWS_BUILD_REGION" \
+    --instance-ids "$iid" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text
   [[ "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
     || die "aws: $iid has no public IPv4 address (got '$host'); is $AWS_BUILD_SUBNET_ID a public subnet?"
   BUILD_SSH_HOST="$host"
@@ -223,20 +252,23 @@ backend_start() {
 # create-image reboots the instance (the default) so the file systems are
 # consistent, then the AMI is waited on until available.
 backend_save() {
-  local name="$1" specs ami state round=1
+  local name="$1" specs ami state round=1 mappings=()
+  if [ -n "$_AWS_IMAGE_MAPPINGS" ]; then
+    mappings=(--block-device-mappings "[$_AWS_IMAGE_MAPPINGS]")
+  fi
   specs="$(_aws_tag_specs "image snapshot" \
     image-build-recipe "$IMAGE_BUILD_RECIPE" image-build-commit "$IMAGE_BUILD_COMMIT")"
   ami="$(mutate aws ec2 create-image --region "$AWS_BUILD_REGION" \
     --instance-id "$BUILD_VM_ID" --name "$name" --tag-specifications "$specs" \
-    --query ImageId --output text)"
+    ${mappings[@]+"${mappings[@]}"} --query ImageId --output text)"
   if [ "$DRY_RUN" = 1 ]; then
     ami=ami-dryrunimage
   fi
   [[ "$ami" =~ ^ami-[0-9a-z]+$ ]] || die "aws: create-image returned '$ami', not an AMI ID"
   until mutate aws ec2 wait image-available --region "$AWS_BUILD_REGION" --image-ids "$ami" \
     --output json >&2; do
-    state="$(query pending aws ec2 describe-images --region "$AWS_BUILD_REGION" \
-      --image-ids "$ami" --query 'Images[0].State' --output text)"
+    capture state query pending aws ec2 describe-images --region "$AWS_BUILD_REGION" \
+      --image-ids "$ami" --query 'Images[0].State' --output text
     if [ "$state" = available ]; then
       break
     fi

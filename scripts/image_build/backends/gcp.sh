@@ -165,9 +165,9 @@ backend_start() {
   BUILD_VM_ID="$run_id"
   # gcloud prints a table on stdout, which carries only templates.yaml lines.
   mutate gcloud "${args[@]}" >&2
-  host="$(query "nat-ip-of-$run_id" gcloud compute instances describe "$run_id" \
+  capture host query "nat-ip-of-$run_id" gcloud compute instances describe "$run_id" \
     --project "$GCP_BUILD_PROJECT" --zone "$GCP_BUILD_ZONE" \
-    --format 'value(networkInterfaces[0].accessConfigs[0].natIP)')"
+    --format 'value(networkInterfaces[0].accessConfigs[0].natIP)'
   [ -n "$host" ] || die "gcp: instance $run_id has no external IP"
   BUILD_SSH_HOST="$host"
   BUILD_SSH_JUMP=""

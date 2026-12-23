@@ -49,11 +49,11 @@ NODE_TOOLS = ("qm", "pvesh", "pvesm", "vzdump", "qmrestore", "pct", "scp", "ls",
 #   <tool> a node tool on node $FAKE_PVE_NODE: logged to $PVE_LOG as
 #         "<node>\t<command>" and acted on in $PVE_STATE.
 # flock runs the real one, on a lock file next to $PVE_STATE instead of the
-# node's. Each qm call that changes a VM logs whether that VM's lock was held
-# to $PVE_LOG.locks.
+# node's. Each qm call that changes a build VM logs whether that VM's lock was
+# held to $PVE_LOG.locks.
 # FAKE_PVE_TAKEOVER="<when>|<guest JSON>": VMID 8000 changes hands (a guest of
 # null: it is destroyed) when a command for the build VM contains <when>, or
-# once `qm <when>` on 8000 is done.
+# once `qm <when>` that made or changed 8000 is done.
 FAKE_PVE = r'''#!/usr/bin/env python3
 import fnmatch, json, os, shlex, shutil, subprocess, sys
 
@@ -68,6 +68,12 @@ def real(name):
 
 def lock_file(vmid):
     return "%s.image-build-%s.lock" % (os.environ["PVE_STATE"], vmid)
+
+
+def log_lock(sub, vmid):
+    held = subprocess.run([real("flock"), "-n", lock_file(vmid), "true"]).returncode == 1
+    with open(os.environ["PVE_LOG"] + ".locks", "a") as f:
+        f.write("%s %s %s\n" % (sub, vmid, "held" if held else "free"))
 
 
 def takeover(when, state):
@@ -240,6 +246,7 @@ elif prog == "qm":
                 {"name": "eth0", "ip-addresses": [{"ip-address-type": "ipv6", "ip-address": "fe80::1"},
                                                   {"ip-address-type": "ipv4", "ip-address": "192.0.2.10"}]}]))
         elif w[2] == "exec":
+            log_lock("exec", vmid)
             print(json.dumps({"exitcode": int(os.environ.get("FAKE_PVE_EXEC_EXITCODE", "0")),
                               "exited": 1, "out-data": ""}))
         else:
@@ -251,10 +258,9 @@ elif prog == "qm":
         print(os.environ["FAKE_PVE_QM_CONFIG_ERROR"], file=sys.stderr)
         done(255)
     g = local_vm(vmid)
-    if sub in ("shutdown", "stop", "template", "destroy") or (sub == "set" and "--name" in w):
-        held = subprocess.run([real("flock"), "-n", lock_file(vmid), "true"]).returncode == 1
-        with open(os.environ["PVE_LOG"] + ".locks", "a") as f:
-            f.write("%s %s %s\n" % (sub, vmid, "held" if held else "free"))
+    # A new description is written only to a finished template.
+    if sub in ("start", "shutdown", "stop", "template", "destroy") or (sub == "set" and "--description" not in w):
+        log_lock(sub, vmid)
     if sub == "clone":
         new = w[3]
         if new in guests:
@@ -297,7 +303,7 @@ elif prog == "qm":
         print("status: " + g["status"])
     else:
         refuse("unexpected: " + shlex.join(w))
-    if vmid == "8000" and sub in ("shutdown", "set", "template"):
+    if sub == "clone" or (vmid == "8000" and sub in ("set", "start", "shutdown", "template")):
         takeover(" ".join(w[1:]), state)
 else:
     refuse("unexpected: " + shlex.join(w))
@@ -699,11 +705,27 @@ def test_proxmox_save_never_touches_a_vmid_that_changed_hands(tmp_path, when, no
     result = _build(env, recipe, "proxmox")
     assert result.returncode == 1, result.stderr
     assert _state(tmp_path).get("8000") == now, result.stderr
-    assert "not saved" in result.stderr, result.stderr
+    assert "not changed" in result.stderr, result.stderr
     # No advice to delete what may be another build's image.
     assert "qm destroy" not in result.stderr, result.stderr
     assert result.stdout == "" and not _build_log(tmp_path).exists()
     assert not any(c.startswith("vzdump") for c in _pve_cmds(tmp_path))
+
+
+@pytest.mark.parametrize("when", ["clone 8100 8000", "set 8000 --memory", "start 8000"],
+                         ids=["before-configure", "before-start", "before-guest-key"])
+def test_proxmox_start_never_touches_a_vmid_that_changed_hands(tmp_path, when):
+    # The same before the first SSH: a build that stalled past its expiry must
+    # not configure or start another build's VM, nor put its key into it.
+    env, recipe = _pve_env(tmp_path, _cluster())
+    env["FAKE_PVE_TAKEOVER"] = f"{when}|{json.dumps(OTHER_RUN)}"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert "VM 8000 is not tagged image-build=" in result.stderr and "not changed" in result.stderr, result.stderr
+    assert _state(tmp_path)["8000"] == OTHER_RUN
+    pve = _pve_cmds(tmp_path, "pve")
+    taken = next(i for i, c in enumerate(pve) if c.startswith(f"qm {when}"))
+    assert [c for c in pve[taken + 1:] if re.match(r"qm (set|start|stop|destroy|guest exec) 8000", c)] == []
 
 
 def test_proxmox_node_ssh_is_bounded(tmp_path):
@@ -720,8 +742,10 @@ def test_proxmox_node_ssh_is_bounded(tmp_path):
 
 
 def test_proxmox_save_and_destroy_steps_hold_the_vmid_lock(tmp_path):
-    # Every change a save, a cleanup or a reap makes to a VM is made with that
+    # Every change a build, a cleanup or a reap makes to a VM is made with that
     # VMID's lock held on the node, so none can run inside another.
+    start = ["set 8000 held", "start 8000 held", "exec 8000 held"]
+
     def changes(sub, env, *args):
         _build(env, *args)
         return (tmp_path / sub / "pve.log.locks").read_text().splitlines()
@@ -729,12 +753,12 @@ def test_proxmox_save_and_destroy_steps_hold_the_vmid_lock(tmp_path):
     env, recipe = _pve_env(tmp_path / "save", _cluster())
     env["FAKE_PVE_SHUTDOWN_FAIL"] = "1"
     # 8500 is the replica, which sync_template.sh makes on the other node.
-    assert [c for c in changes("save", env, recipe, "proxmox") if " 8000 " in c] == [
+    assert [c for c in changes("save", env, recipe, "proxmox") if " 8000 " in c] == start + [
         "shutdown 8000 held", "stop 8000 held", "set 8000 held", "template 8000 held"]
 
     env, recipe = _pve_env(tmp_path / "cleanup", _cluster())
     env["FAKE_SSH_FAIL_ON"] = "verify.sh"
-    assert changes("cleanup", env, recipe, "proxmox") == ["stop 8000 held", "destroy 8000 held"]
+    assert changes("cleanup", env, recipe, "proxmox") == start + ["stop 8000 held", "destroy 8000 held"]
 
     env, _recipe = _pve_env(tmp_path / "reap", _cluster(**{"8003": _guest("pve", "x", description=EXPIRED)}))
     assert changes("reap", env, "--reap", "proxmox") == ["stop 8003 held", "destroy 8003 held"]

@@ -17,12 +17,12 @@
 # yet, being held as `lock: clone`, and a destroy that finds no tag refuses
 # it), and "image=<image-name>" once it is a template. A destroy re-checks the
 # tag on the node, in the same remote command, immediately before `qm stop`
-# and again before `qm destroy`, and never destroys a template. The save
-# checks it the same way before each step that changes the VM (shutdown or
-# stop, rename, template): past the build's expiry a reap may destroy the VM,
-# and another build may then own its VMID. Each of these remote commands holds
-# the VMID's lock on the node (_pve_locked), so a save step and a destroy
-# never overlap.
+# and again before `qm destroy`, and never destroys a template. The build
+# checks it the same way before each step that changes the VM, from the clone
+# to the template (configure, start, guest key, shutdown or stop, rename,
+# template): past the build's expiry a reap may destroy the VM, and another
+# build may then own its VMID. Each of these remote commands holds the VMID's
+# lock on the node (_pve_locked), so a build step and a destroy never overlap.
 #
 # Config: PVE_HOST and PVE_REPLICA_HOST are SSH addresses (root, key auth);
 # PVE_NODE and PVE_REPLICA_NODE are the cluster's node names, as in
@@ -37,8 +37,9 @@ _PVE_BLOCK_MIN=8000
 _PVE_BLOCK_MAX=8499
 _PVE_LEFTOVER_MAX=8999
 _PVE_REPLICA_OFFSET=500
-# How long a save step or a destroy waits for the VMID's lock: longer than
-# the longest holder, a save's `qm shutdown --timeout 300`.
+# How long a build step or a destroy waits for the VMID's lock: longer than
+# the longest holder, a save's `qm shutdown --timeout 300`. The holder itself
+# has no limit: killing `qm template` or `qm destroy` halfway is worse.
 _PVE_LOCK_WAIT=600
 # Connecting is bounded, and a connection whose node stops answering ends
 # after two minutes; a long command that prints nothing is not cut.
@@ -261,11 +262,15 @@ _pve_leftovers() {
 
 # --- mutations ----------------------------------------------------------------
 
-# Run a command in the guest as root/SYSTEM and fail unless it exited 0.
+# Run a command in this run's guest as root/SYSTEM and fail unless it exited 0.
 _pve_guest_exec() {
-  local vmid="$1" out
+  local vmid="$1" out arg line=""
   shift
-  capture out mutate pve qm guest exec "$vmid" --timeout 120 -- "$@"
+  for arg in "$@"; do
+    line+=" $(_pve_q "$arg")"
+  done
+  capture out _pve_owned_step "$vmid" "check
+qm guest exec \$v --timeout 120 --$line"
   if [ "$DRY_RUN" != 1 ]; then
     printf '%s' "$out" | _pve_py execok
   fi
@@ -285,7 +290,7 @@ if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
 EOF
 }
 
-# Run sh script $2 on the node with VMID $1's lock held, so a save step and a
+# Run sh script $2 on the node with VMID $1's lock held, so a build step and a
 # destroy (a cleanup's or a reap's, from any build host) exclude each other.
 # flock holds it on the node until the script is done, even after the SSH
 # session was cut; -o keeps the descriptor from the tools the script runs
@@ -293,9 +298,9 @@ EOF
 # lock a different one.
 _pve_locked() {
   local rc=0
-  mutate pve flock -o -w "$_PVE_LOCK_WAIT" -E 75 "/run/lock/image-build-$1.lock" sh -c "$2" >&2 || rc=$?
+  mutate pve flock -o -w "$_PVE_LOCK_WAIT" -E 75 "/run/lock/image-build-$1.lock" sh -c "$2" || rc=$?
   if [ "$rc" -eq 75 ]; then
-    echo "proxmox: another save or destroy held the lock of VM $1 for ${_PVE_LOCK_WAIT}s; nothing was changed" >&2
+    echo "proxmox: another build step or destroy held /run/lock/image-build-$1.lock on $PVE_NODE for ${_PVE_LOCK_WAIT}s; nothing was changed (see \"The VMID lock\" in the runbook)" >&2
   fi
   return "$rc"
 }
@@ -366,13 +371,13 @@ _pve_set_owned() {
   _PVE_OWNED='printf "%s\n" "$w" | grep -qxF image-build='"$RUN_ID"
 }
 
-# One step of the save: run $2 (sh commands on $v, each change after a `check`)
-# on this run's VM $1 only.
-_pve_save_step() {
+# One step of the build: run $2 (sh commands on $v, each change after a
+# `check`) on this run's VM $1 only.
+_pve_owned_step() {
   local script
   _pve_set_owned
   script="$(_pve_check_script "$1" "$_PVE_OWNED" "is not tagged image-build=$RUN_ID" \
-    "not saved" "not saved" 3)"
+    "not changed" "not changed" 3)"
   _pve_locked "$1" "$script"$'\n'"$2"
 }
 
@@ -460,9 +465,10 @@ backend_start() {
   # tag refuses it (fails closed, so --reap or a hand cleanup is needed).
   mutate pve qm clone "$base" "$vmid" --name "$run_id" --full 1 --storage "$PVE_STORAGE" \
     --description "image-build=$RUN_ID image-build-expires=$BUILD_EXPIRES_UTC" >&2
-  mutate pve qm set "$vmid" --memory "$PVE_MEMORY_MB" --cores "$PVE_CORES" \
-    --net0 "virtio,bridge=$PVE_BUILD_BRIDGE,tag=$PVE_BUILD_VLAN" >&2
-  mutate pve qm start "$vmid" >&2
+  _pve_owned_step "$vmid" "check
+qm set \$v --memory $PVE_MEMORY_MB --cores $PVE_CORES --net0 virtio,bridge=$PVE_BUILD_BRIDGE,tag=$PVE_BUILD_VLAN
+check
+qm start \$v" >&2
   query "" _pve_wait_agent "$vmid" >/dev/null
 
   if [ "$OS_FAMILY" = windows ]; then
@@ -488,18 +494,18 @@ backend_save() {
 
   # Three remote commands, not one: a node goes on with a command whose SSH
   # session was cut, and an interrupted build must not become a template.
-  _pve_save_step "$vmid" 'check
+  _pve_owned_step "$vmid" 'check
 if ! qm shutdown $v --timeout 300; then
   echo "proxmox: shutdown of VM $v failed; stopping it" >&2
   check
   qm stop $v
-fi'
+fi' >&2
   # The build tag stays until the VM is a template, so a VM whose save fails
   # before that is still destroyed (by the core) or reaped.
-  _pve_save_step "$vmid" "check
-qm set \$v --name $(_pve_q "$name")"
-  _pve_save_step "$vmid" 'check
-qm template $v' || rc=$?
+  _pve_owned_step "$vmid" "check
+qm set \$v --name $(_pve_q "$name")" >&2
+  _pve_owned_step "$vmid" 'check
+qm template $v' >&2 || rc=$?
   if [ "$rc" -ne 0 ]; then
     # The conversion may have happened even though the call failed. Only a
     # template with this run's tag counts: the VMID may be another build's.
@@ -535,7 +541,7 @@ backend_destroy() {
   fi
   _pve_guard_vmid "$vmid" "$_PVE_BLOCK_MAX"
   _pve_set_owned
-  _pve_locked "$vmid" "$(_pve_destroy_script "$vmid" "$_PVE_OWNED" "is not tagged image-build=$RUN_ID")"
+  _pve_locked "$vmid" "$(_pve_destroy_script "$vmid" "$_PVE_OWNED" "is not tagged image-build=$RUN_ID")" >&2
   BUILD_VM_ID=""
 }
 
@@ -557,7 +563,7 @@ backend_destroy_id() {
   # Re-checked on the node, in the destroy command itself: one image-build tag
   # in RUN_ID format, and one 12-digit expiry in the past.
   expired='[ "$(printf "%s\n" "$w" | grep -c "^image-build=")" = 1 ] && printf "%s\n" "$w" | grep -qx "image-build=ib-[0-9]\{12\}-[0-9a-f]\{4\}\([0-9a-f]\{12\}\)\{0,1\}" && e=$(printf "%s\n" "$w" | sed -n "s/^image-build-expires=//p") && [ "$(printf "%s\n" "$e" | grep -cx "[0-9]\{12\}")" = 1 ] && [ "$e" -lt '"$now"' ]'
-  _pve_locked "$1" "$(_pve_destroy_script "$1" "$expired" "is not a tagged, expired build VM")"
+  _pve_locked "$1" "$(_pve_destroy_script "$1" "$expired" "is not a tagged, expired build VM")" >&2
 }
 
 backend_templates_yaml() {

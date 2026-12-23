@@ -754,10 +754,14 @@ cleanup() {
     WATCHDOG_PID=""
   fi
   if [ -n "$CHILD_PID" ]; then
-    kill_tree TERM "$CHILD_PID"
-    bounded_wait "$CHILD_PID" "$CHILD_STOP_SECONDS"
-    [ "$BOUNDED_TIMED_OUT" = 1 ] \
-      && cleanup_log "the running command ignored TERM for ${CHILD_STOP_SECONDS}s; killed it"
+    # A signal to the whole process group (Ctrl-C) has often ended the command
+    # already. Bash can lose that exit when it arrives with the signal, and a
+    # `wait` for it then blocks for the whole bound: wait only if it is there.
+    if kill_tree TERM "$CHILD_PID"; then
+      bounded_wait "$CHILD_PID" "$CHILD_STOP_SECONDS"
+      [ "$BOUNDED_TIMED_OUT" = 1 ] \
+        && cleanup_log "the running command ignored TERM for ${CHILD_STOP_SECONDS}s; killed it"
+    fi
     CHILD_PID=""
   fi
   [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"

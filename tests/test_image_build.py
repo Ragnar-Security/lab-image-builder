@@ -1127,8 +1127,11 @@ def test_signal_during_setup_destroys_once(tmp_path, sig):
 def test_signal_with_log_reader_dead_destroys_once(tmp_path, sig):
     # The signal reached the whole process group: the in-flight setup ssh, and
     # the reader of the builder's stderr (gone before the trap writes a line).
-    rc, calls, _, _ = _signalled_build(tmp_path, [sig], log_reader_dead=True, group=True)
+    rc, calls, _, elapsed = _signalled_build(tmp_path, [sig], log_reader_dead=True, group=True)
     assert rc == SIGNAL_RC[sig]
+    # The ssh is gone already: the trap does not sit out the 20 s it would
+    # give one that ignored the signal.
+    assert elapsed < 10, elapsed
     _assert_destroyed_once(tmp_path, calls)
 
 

@@ -13,9 +13,12 @@
 # a mutation made, so a dry run has nothing to wait for. Every call names
 # --region and --output; a scalar is read with --query and --output text.
 #
-# The build instance and its root volume carry exactly image-build=<run ID>
-# and image-build-expires=<yyyymmddhhmm UTC>. The image and its snapshots carry
-# image-build-recipe and image-build-commit instead: the product never expires.
+# The build instance and its volumes carry exactly image-build=<run ID> and
+# image-build-expires=<yyyymmddhhmm UTC>. Every EBS volume the launch creates,
+# including any the base AMI maps besides its root, is deleted when the
+# instance is terminated, so no cleanup looks for volumes. The image and its
+# snapshots carry image-build-recipe and image-build-commit instead: the
+# product never expires.
 
 # The config keys this backend reads (the core imports only these).
 BACKEND_CONFIG_PREFIX=AWS_
@@ -167,7 +170,7 @@ backend_resolve_base() {
 }
 
 backend_start() {
-  local base="$2" pubkey_file="$3" pubkey root specs user_data iid host
+  local base="$2" pubkey_file="$3" pubkey root volumes device size mappings specs user_data iid host
   local key_re='^ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._:-]+)?$'
   [[ "$AWS_INSTANCE_TYPE" =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]] \
     || die "aws: AWS_INSTANCE_TYPE must look like t3.small (got '$AWS_INSTANCE_TYPE')"
@@ -178,6 +181,22 @@ backend_start() {
   capture root query /dev/sda1 aws ec2 describe-images --region "$AWS_BUILD_REGION" \
     --image-ids "$base" --query 'Images[0].RootDeviceName' --output text
   [[ "$root" =~ ^/dev/[a-z0-9]+$ ]] || die "aws: cannot read the root device of $base (got '$root')"
+  mappings="{\"DeviceName\":\"$root\",\"Ebs\":{\"VolumeSize\":${AWS_DISK_GB:-$DISK_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}"
+
+  # An AMI's other volumes keep the AMI's own DeleteOnTermination, false
+  # unless its maker set it, and would outlive the build. An entry that names
+  # an AMI's device overrides that device; its snapshot still comes from the
+  # AMI, so the entry repeats only the size.
+  capture volumes query "$root"$'\t'"${AWS_DISK_GB:-$DISK_GB}" \
+    aws ec2 describe-images --region "$AWS_BUILD_REGION" --image-ids "$base" \
+    --query 'Images[0].BlockDeviceMappings[?Ebs].[DeviceName, Ebs.VolumeSize]' --output text
+  while IFS=$'\t' read -r device size; do
+    [[ "$device" =~ ^[A-Za-z0-9/._-]+$ && "$size" =~ ^[1-9][0-9]*$ ]] \
+      || die "aws: cannot read the EBS volumes $base maps (got '$volumes')"
+    if [ "$device" != "$root" ]; then
+      mappings+=",{\"DeviceName\":\"$device\",\"Ebs\":{\"VolumeSize\":$size,\"DeleteOnTermination\":true}}"
+    fi
+  done <<< "$volumes"
 
   specs="$(_aws_tag_specs "instance volume" image-build "$RUN_ID" image-build-expires "$BUILD_EXPIRES_UTC")"
   user_data="$(dirname "$pubkey_file")/aws-user-data"
@@ -193,7 +212,7 @@ backend_start() {
     --image-id "$base" --count 1 --instance-type "$AWS_INSTANCE_TYPE" \
     --subnet-id "$AWS_BUILD_SUBNET_ID" --security-group-ids "$AWS_BUILD_SG_ID" \
     --associate-public-ip-address \
-    --block-device-mappings "[{\"DeviceName\":\"$root\",\"Ebs\":{\"VolumeSize\":${AWS_DISK_GB:-$DISK_GB},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+    --block-device-mappings "[$mappings]" \
     --tag-specifications "$specs" \
     --metadata-options HttpTokens=required,HttpEndpoint=enabled \
     --user-data "file://$user_data" \

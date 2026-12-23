@@ -517,7 +517,7 @@ Where they go, per backend; everything else a build creates is removed with that
 | Backend | Tagged ownership unit |
 |---|---|
 | Proxmox | The build VM's description, as two space-separated words. |
-| AWS | The instance and its root volume. |
+| AWS | The instance and its volumes. |
 | GCP | The instance (labels); its boot disk is deleted with it and carries none. |
 | Azure | The build's own resource group (which holds the VM, NIC, public IP and disk). The group carries four tags, see "Azure"; the VM in it carries `image-build` and `image-build-expires`. |
 
@@ -984,14 +984,17 @@ then copy it to the replica node with `sync_template.sh`.
 
 The build runs one instance from the newest available AMI matching `BASE_AWS`,
 in `AWS_BUILD_SUBNET_ID`, with a public IPv4 address, IMDSv2 required, and a
-`DISK_GB` (or `AWS_DISK_GB`) gp3 root volume that is deleted on termination. The key goes in as
+`DISK_GB` (or `AWS_DISK_GB`) gp3 root volume. Every EBS volume of the instance
+is deleted on termination: the root, and any other volume the base AMI maps,
+whatever the AMI says (the image keeps those volumes, with that setting). The
+builder never looks for volumes to delete. The key goes in as
 user data: on Linux, cloud-init creates `builder` with passwordless sudo and the
 key; on Windows, EC2Launch runs a script that installs OpenSSH Server, writes
 `administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. The image
 is made with `create-image`, which reboots the instance, and is waited on
 until it is `available`.
 
-The instance and its root volume carry the two build tags. The AMI and its
+The instance and its volumes carry the two build tags. The AMI and its
 snapshots carry `image-build-recipe` and `image-build-commit`.
 `--reap aws` scans `AWS_BUILD_REGION` only. `templates.yaml` gets
 `aws: {image_id, instance_type, disk_gb}`.

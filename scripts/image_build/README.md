@@ -652,7 +652,37 @@ or a reap's, from any build host) runs under `flock` on
 a build step. One waits up to 10 minutes for the other, then fails and changes
 nothing. The lock files are empty; leave them in place. Builder versions
 without this lock do not take part in it, so do not mix versions on one
-cluster.
+cluster. A `qm` command an operator types does not take it either.
+
+**When `qm template` or `qm destroy` hangs on the node.** The command that
+holds the lock has no time limit: stopped halfway, either one can leave a VM
+that is neither whole nor gone. A storage that does not answer is the usual
+reason. What you see:
+
+- the build whose command it is prints nothing more after `seal (KEEP_SSH=...)`
+  when its save hangs; its cleanup prints `ERROR: the destroy did not finish
+  within 900s and was killed` when its destroy hangs, and only the builder's
+  side was killed: the command goes on at the node. A `--reap` just stops
+  printing;
+- any other step or destroy for that VMID fails after 10 minutes with
+  `another build step or destroy held /run/lock/image-build-<vmid>.lock`.
+
+Find the holder on `PVE_NODE`, then what it runs:
+
+```
+lslocks -o COMMAND,PID,PATH | grep image-build-<vmid>
+ps -e -o pid,etime,stat,args --forest | grep -A 4 '^ *<pid> '
+```
+
+Then repair what it waits for (`pvesm status` and the kernel log name a
+storage that hangs). The command finishes by itself, and the lock is free
+again. Do not kill it, do not kill the `flock` above it (the command would go
+on without the lock), and do not delete the lock file (the next step would lock
+a new one and run at the same time). If the storage cannot be repaired without
+a restart of the node, restart it; that clears the lock. Afterwards read
+`qm config <vmid>`: remove a template by hand, as below; a VM that still
+carries the build tags goes with `--reap proxmox` once it has expired; one
+that shows a `lock:` line needs `qm unlock <vmid>` first.
 
 **SSH to the nodes.** Every call gives up connecting after 10 seconds, and
 ends when the node has not answered for 2 minutes. A long command that prints

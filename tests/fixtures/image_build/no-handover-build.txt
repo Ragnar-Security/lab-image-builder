@@ -1,0 +1,375 @@
+# linux
+git -C <tmp>/course/labs/demo rev-parse --show-toplevel
+git -C <tmp>/course/labs/demo rev-parse --show-prefix
+git -C <tmp>/course/labs/demo rev-parse HEAD
+git -C <tmp>/course status --porcelain --untracked-files=all -- :(exclude)coursework/deploy/image-build/BUILD-LOG.tsv
+backend_check_config region=test-1
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_resolve_base fake-base-*
+fake-cloud resolve fake-base-*
+backend_start <run> base-1234 <tmp>/tmp/image-build.<random>/key.pub expires=<minute>
+fake-cloud start <run> base-1234 image-build=<run> image-build-expires=<minute>
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 mkdir -p /tmp/image-build
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz builder@192.0.2.10:/tmp/image-build/payload.tgz
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 tar -xzf /tmp/image-build/payload.tgz -C /tmp/image-build
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 rm -f /tmp/image-build/payload.tgz
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 cat /proc/sys/kernel/random/boot_id
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./setup.sh'\'''
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 test -d /tmp/image-build
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./verify.sh'\'''
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 cat /etc/ssh/ssh_host_*_key.pub
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/seal_linux.sh builder@192.0.2.10:/tmp/image-build/seal_linux.sh
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash /tmp/image-build/seal_linux.sh no
+backend_save example-lab-linux-abc1234-<minute>
+fake-cloud save vm-<run> example-lab-linux-abc1234-<minute> candidate
+backend_destroy vm-<run>
+fake-cloud destroy vm-<run>
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_prove_start <run> img-example-lab-linux-abc1234-<minute> <tmp>/tmp/image-build.<random>/key.pub <tmp>/tmp/image-build.<random>/proof-open expires=<minute>
+fake-cloud prove <run> img-example-lab-linux-abc1234-<minute> image-build=<run> image-build-expires=<minute>
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo cat /run/image-proof/result
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 cat /etc/ssh/ssh_host_*_key.pub
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 mkdir -p /tmp/image-build
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz builder@192.0.2.10:/tmp/image-build/payload.tgz
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 tar -xzf /tmp/image-build/payload.tgz -C /tmp/image-build
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 rm -f /tmp/image-build/payload.tgz
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./verify.sh'\'''
+backend_destroy vm-<run>
+fake-cloud destroy vm-<run>
+backend_replicate 
+fake-cloud replicate img-example-lab-linux-abc1234-<minute>
+backend_accept example-lab-linux-abc1234-<minute>
+fake-cloud accept example-lab-linux-abc1234-<minute>
+backend_templates_yaml proven-img-example-lab-linux-abc1234-<minute>
+
+[image-build] run <run>: labs/demo/recipe.env@abc1234 on fake -> example-lab-linux-abc1234-<minute> (expires <minute> UTC)
+[image-build] base: base-1234
+[image-build] build VM vm-<run> at builder@192.0.2.10
+[image-build] waiting up to 900s for SSH to builder@192.0.2.10 to answer 3 times in a row
+[image-build] SSH to builder@192.0.2.10 answered 3 times in a row
+[image-build] setup pass 1/1: setup.sh
+[image-build] waiting up to 900s for SSH to builder@192.0.2.10 to answer 3 times in a row
+[image-build] SSH to builder@192.0.2.10 answered 3 times in a row
+[image-build] verify: verify.sh
+[image-build] seal (KEEP_SSH=no)
+[image-build] candidate: img-example-lab-linux-abc1234-<minute>
+[image-build] proof (verify) of img-example-lab-linux-abc1234-<minute>: run <run> (expires <minute> UTC)
+[image-build] proof VM vm-<run> at builder@192.0.2.10
+[image-build] waiting up to 900s for SSH to builder@192.0.2.10 to answer 3 times in a row
+[image-build] SSH to builder@192.0.2.10 answered 3 times in a row
+[image-build] proof script: verify.sh
+[image-build] proof (verify) of img-example-lab-linux-abc1234-<minute> passed
+[image-build] image accepted: proven-img-example-lab-linux-abc1234-<minute>
+[image-build] templates.yaml lines for example-lab-linux-abc1234-<minute>:
+[image-build] time per step (h:mm:ss):
+[image-build]   <time>  resolve base
+[image-build]   <time>  start build VM
+[image-build]   <time>  upload payload
+[image-build]   <time>  setup pass 1/1
+[image-build]   <time>  verify
+[image-build]   <time>  read host keys
+[image-build]   <time>  seal
+[image-build]   <time>  save image
+[image-build]   <time>  destroy build VM
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: start VM
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: wait for SSH
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: leftovers
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: host keys
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: upload payload
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: verify.sh
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: destroy VM
+[image-build]   <time>  copy image
+[image-build]   <time>  accept image
+[image-build]   <time>  write build log
+[image-build]   <time>  templates.yaml
+[image-build]   <time>  total
+
+fake: {image: proven-img-example-lab-linux-abc1234-<minute>, disk_gb: 20}
+
+# linux --dry-run
+git -C <tmp>/course/labs/demo rev-parse --show-toplevel
+git -C <tmp>/course/labs/demo rev-parse --show-prefix
+git -C <tmp>/course/labs/demo rev-parse HEAD
+git -C <tmp>/course status --porcelain --untracked-files=all -- :(exclude)coursework/deploy/image-build/BUILD-LOG.tsv
+backend_check_config region=test-1
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_resolve_base fake-base-*
+backend_start <run> fake-base-id <tmp>/tmp/image-build.<random>/key.pub expires=<minute>
+backend_save example-lab-linux-abc1234-<minute>
+backend_destroy vm-<run>
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_prove_start <run> img-example-lab-linux-abc1234-<minute> <tmp>/tmp/image-build.<random>/key.pub <tmp>/tmp/image-build.<random>/proof-open expires=<minute>
+backend_destroy vm-<run>
+backend_replicate 
+backend_accept example-lab-linux-abc1234-<minute>
+backend_templates_yaml proven-img-example-lab-linux-abc1234-<minute>
+
+[image-build] DRY RUN: nothing that reaches a VM or a cloud is executed
+[image-build] run <run>: labs/demo/recipe.env@abc1234 on fake -> example-lab-linux-abc1234-<minute> (expires <minute> UTC)
+DRY-RUN: fake-cloud resolve fake-base-*
+[image-build] base: fake-base-id
+DRY-RUN: fake-cloud start <run> fake-base-id image-build=<run> image-build-expires=<minute>
+[image-build] build VM vm-<run> at builder@192.0.2.10
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+DRY-RUN: tar -C <tmp>/course/labs/demo/payload -czf <tmp>/tmp/image-build.<random>/payload.tgz --exclude=packer --exclude=*.iso .
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 mkdir -p /tmp/image-build
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz builder@192.0.2.10:/tmp/image-build/payload.tgz
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 tar -xzf /tmp/image-build/payload.tgz -C /tmp/image-build
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 rm -f /tmp/image-build/payload.tgz
+[image-build] setup pass 1/1: setup.sh
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 cat /proc/sys/kernel/random/boot_id
+[image-build] DRY RUN: if setup exits 100, the core runs on the VM: nohup sudo systemctl reboot >/dev/null 2>&1 </dev/null &
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./setup.sh'\'''
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 test -d /tmp/image-build
+[image-build] verify: verify.sh
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./verify.sh'\'''
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 cat /etc/ssh/ssh_host_*_key.pub
+[image-build] seal (KEEP_SSH=no)
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/seal_linux.sh builder@192.0.2.10:/tmp/image-build/seal_linux.sh
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash /tmp/image-build/seal_linux.sh no
+DRY-RUN: fake-cloud save vm-<run> example-lab-linux-abc1234-<minute> candidate
+[image-build] candidate: img-example-lab-linux-abc1234-<minute>
+DRY-RUN: fake-cloud destroy vm-<run>
+[image-build] proof (verify) of img-example-lab-linux-abc1234-<minute>: run <run> (expires <minute> UTC)
+DRY-RUN: fake-cloud prove <run> img-example-lab-linux-abc1234-<minute> image-build=<run> image-build-expires=<minute>
+[image-build] proof VM vm-<run> at builder@192.0.2.10
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 exit 0
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo cat /run/image-proof/result
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 cat /etc/ssh/ssh_host_*_key.pub
+DRY-RUN: tar -C <tmp>/course/labs/demo/payload -czf <tmp>/tmp/image-build.<random>/payload.tgz --exclude=packer --exclude=*.iso .
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 mkdir -p /tmp/image-build
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz builder@192.0.2.10:/tmp/image-build/payload.tgz
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 tar -xzf /tmp/image-build/payload.tgz -C /tmp/image-build
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 rm -f /tmp/image-build/payload.tgz
+[image-build] proof script: verify.sh
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 builder@192.0.2.10 sudo bash -c 'cd /tmp/image-build && bash '\''./verify.sh'\'''
+DRY-RUN: fake-cloud destroy vm-<run>
+[image-build] proof (verify) of img-example-lab-linux-abc1234-<minute> passed
+DRY-RUN: fake-cloud replicate img-example-lab-linux-abc1234-<minute>
+DRY-RUN: fake-cloud accept example-lab-linux-abc1234-<minute>
+[image-build] image accepted: proven-img-example-lab-linux-abc1234-<minute>
+DRY-RUN: append to <tmp>/course/coursework/deploy/image-build/BUILD-LOG.tsv: <date>	fake	proven-img-example-lab-linux-abc1234-<minute>	example-lab-linux-abc1234-<minute>	fake-base-id	labs/demo/recipe.env	abc1234	pass
+[image-build] templates.yaml lines for example-lab-linux-abc1234-<minute>:
+[image-build] time per step (h:mm:ss):
+[image-build]   <time>  resolve base
+[image-build]   <time>  start build VM
+[image-build]   <time>  upload payload
+[image-build]   <time>  setup pass 1/1
+[image-build]   <time>  verify
+[image-build]   <time>  read host keys
+[image-build]   <time>  seal
+[image-build]   <time>  save image
+[image-build]   <time>  destroy build VM
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: start VM
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: wait for SSH
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: leftovers
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: host keys
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: upload payload
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: verify.sh
+[image-build]   <time>  proof of img-example-lab-linux-abc1234-<minute>: destroy VM
+[image-build]   <time>  copy image
+[image-build]   <time>  accept image
+[image-build]   <time>  write build log
+[image-build]   <time>  templates.yaml
+[image-build]   <time>  total
+
+fake: {image: proven-img-example-lab-linux-abc1234-<minute>, disk_gb: 20}
+
+# windows
+git -C <tmp>/course/labs/demo rev-parse --show-toplevel
+git -C <tmp>/course/labs/demo rev-parse --show-prefix
+git -C <tmp>/course/labs/demo rev-parse HEAD
+git -C <tmp>/course status --porcelain --untracked-files=all -- :(exclude)coursework/deploy/image-build/BUILD-LOG.tsv
+backend_check_config region=test-1
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_resolve_base fake-base-*
+fake-cloud resolve fake-base-*
+backend_start <run> base-1234 <tmp>/tmp/image-build.<random>/key.pub expires=<minute>
+fake-cloud start <run> base-1234 image-build=<run> image-build-expires=<minute>
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "New-Item -ItemType Directory -Force -Path C:\image-build | Out-Null"
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz Administrator@192.0.2.10:C:/image-build/payload.tgz
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/expand_payload.ps1 Administrator@192.0.2.10:C:/image-build/expand_payload.ps1
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Get-Command tar.exe -ErrorAction SilentlyContinue) { tar.exe -xzf C:\image-build\payload.tgz -C C:\image-build } else { & C:\image-build\expand_payload.ps1 -Archive C:\image-build\payload.tgz -Destination C:\image-build }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path C:\image-build\payload.tgz) { Remove-Item -Force C:\image-build\payload.tgz }; if (Test-Path C:\image-build\expand_payload.ps1) { Remove-Item -Force C:\image-build\expand_payload.ps1 }"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "(Get-Process -Id 4).StartTime.ToFileTimeUtc()"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\image-build\setup.ps1"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\image-build\verify.ps1"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content C:\ProgramData\ssh\ssh_host_*_key.pub"
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/seal_windows.ps1 Administrator@192.0.2.10:C:/image-build/seal_windows.ps1
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File C:\image-build\seal_windows.ps1
+backend_save example-lab-windows-abc1234-<minute>
+fake-cloud save vm-<run> example-lab-windows-abc1234-<minute> candidate
+backend_destroy vm-<run>
+fake-cloud destroy vm-<run>
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_prove_start <run> img-example-lab-windows-abc1234-<minute> <tmp>/tmp/image-build.<random>/key.pub <tmp>/tmp/image-build.<random>/proof-open expires=<minute>
+fake-cloud prove <run> img-example-lab-windows-abc1234-<minute> image-build=<run> image-build-expires=<minute>
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content C:\ProgramData\image-proof\result.txt"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content C:\ProgramData\ssh\ssh_host_*_key.pub"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "New-Item -ItemType Directory -Force -Path C:\image-build | Out-Null"
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz Administrator@192.0.2.10:C:/image-build/payload.tgz
+scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/expand_payload.ps1 Administrator@192.0.2.10:C:/image-build/expand_payload.ps1
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Get-Command tar.exe -ErrorAction SilentlyContinue) { tar.exe -xzf C:\image-build\payload.tgz -C C:\image-build } else { & C:\image-build\expand_payload.ps1 -Archive C:\image-build\payload.tgz -Destination C:\image-build }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path C:\image-build\payload.tgz) { Remove-Item -Force C:\image-build\payload.tgz }; if (Test-Path C:\image-build\expand_payload.ps1) { Remove-Item -Force C:\image-build\expand_payload.ps1 }"
+ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\image-build\verify.ps1"
+backend_destroy vm-<run>
+fake-cloud destroy vm-<run>
+backend_replicate 
+fake-cloud replicate img-example-lab-windows-abc1234-<minute>
+backend_accept example-lab-windows-abc1234-<minute>
+fake-cloud accept example-lab-windows-abc1234-<minute>
+backend_templates_yaml proven-img-example-lab-windows-abc1234-<minute>
+
+[image-build] run <run>: labs/demo/recipe.env@abc1234 on fake -> example-lab-windows-abc1234-<minute> (expires <minute> UTC)
+[image-build] base: base-1234
+[image-build] build VM vm-<run> at Administrator@192.0.2.10
+[image-build] waiting up to 900s for SSH to Administrator@192.0.2.10 to answer 3 times in a row
+[image-build] SSH to Administrator@192.0.2.10 answered 3 times in a row
+[image-build] setup pass 1/1: setup.ps1
+[image-build] waiting up to 900s for SSH to Administrator@192.0.2.10 to answer 3 times in a row
+[image-build] SSH to Administrator@192.0.2.10 answered 3 times in a row
+[image-build] verify: verify.ps1
+[image-build] seal (KEEP_SSH=no)
+[image-build] candidate: img-example-lab-windows-abc1234-<minute>
+[image-build] proof (verify) of img-example-lab-windows-abc1234-<minute>: run <run> (expires <minute> UTC)
+[image-build] proof VM vm-<run> at Administrator@192.0.2.10
+[image-build] waiting up to 900s for SSH to Administrator@192.0.2.10 to answer 3 times in a row
+[image-build] SSH to Administrator@192.0.2.10 answered 3 times in a row
+[image-build] proof script: verify.ps1
+[image-build] proof (verify) of img-example-lab-windows-abc1234-<minute> passed
+[image-build] image accepted: proven-img-example-lab-windows-abc1234-<minute>
+[image-build] templates.yaml lines for example-lab-windows-abc1234-<minute>:
+[image-build] time per step (h:mm:ss):
+[image-build]   <time>  resolve base
+[image-build]   <time>  start build VM
+[image-build]   <time>  upload payload
+[image-build]   <time>  setup pass 1/1
+[image-build]   <time>  verify
+[image-build]   <time>  read host keys
+[image-build]   <time>  seal
+[image-build]   <time>  save image
+[image-build]   <time>  destroy build VM
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: start VM
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: wait for SSH
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: leftovers
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: host keys
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: upload payload
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: verify.ps1
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: destroy VM
+[image-build]   <time>  copy image
+[image-build]   <time>  accept image
+[image-build]   <time>  write build log
+[image-build]   <time>  templates.yaml
+[image-build]   <time>  total
+
+fake: {image: proven-img-example-lab-windows-abc1234-<minute>, disk_gb: 20}
+
+# windows --dry-run
+git -C <tmp>/course/labs/demo rev-parse --show-toplevel
+git -C <tmp>/course/labs/demo rev-parse --show-prefix
+git -C <tmp>/course/labs/demo rev-parse HEAD
+git -C <tmp>/course status --porcelain --untracked-files=all -- :(exclude)coursework/deploy/image-build/BUILD-LOG.tsv
+backend_check_config region=test-1
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_resolve_base fake-base-*
+backend_start <run> fake-base-id <tmp>/tmp/image-build.<random>/key.pub expires=<minute>
+backend_save example-lab-windows-abc1234-<minute>
+backend_destroy vm-<run>
+ssh-keygen -q -t ed25519 -N  -C <run> -f <tmp>/tmp/image-build.<random>/key
+backend_prove_start <run> img-example-lab-windows-abc1234-<minute> <tmp>/tmp/image-build.<random>/key.pub <tmp>/tmp/image-build.<random>/proof-open expires=<minute>
+backend_destroy vm-<run>
+backend_replicate 
+backend_accept example-lab-windows-abc1234-<minute>
+backend_templates_yaml proven-img-example-lab-windows-abc1234-<minute>
+
+[image-build] DRY RUN: nothing that reaches a VM or a cloud is executed
+[image-build] run <run>: labs/demo/recipe.env@abc1234 on fake -> example-lab-windows-abc1234-<minute> (expires <minute> UTC)
+DRY-RUN: fake-cloud resolve fake-base-*
+[image-build] base: fake-base-id
+DRY-RUN: fake-cloud start <run> fake-base-id image-build=<run> image-build-expires=<minute>
+[image-build] build VM vm-<run> at Administrator@192.0.2.10
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+DRY-RUN: tar -C <tmp>/course/labs/demo/payload -czf <tmp>/tmp/image-build.<random>/payload.tgz --exclude=packer --exclude=*.iso .
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "New-Item -ItemType Directory -Force -Path C:\image-build | Out-Null"
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz Administrator@192.0.2.10:C:/image-build/payload.tgz
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/expand_payload.ps1 Administrator@192.0.2.10:C:/image-build/expand_payload.ps1
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Get-Command tar.exe -ErrorAction SilentlyContinue) { tar.exe -xzf C:\image-build\payload.tgz -C C:\image-build } else { & C:\image-build\expand_payload.ps1 -Archive C:\image-build\payload.tgz -Destination C:\image-build }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path C:\image-build\payload.tgz) { Remove-Item -Force C:\image-build\payload.tgz }; if (Test-Path C:\image-build\expand_payload.ps1) { Remove-Item -Force C:\image-build\expand_payload.ps1 }"
+[image-build] setup pass 1/1: setup.ps1
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "(Get-Process -Id 4).StartTime.ToFileTimeUtc()"
+[image-build] DRY RUN: if setup exits 100, the core runs on the VM: powershell -NoProfile -ExecutionPolicy Bypass -Command "Restart-Computer -Force"
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\image-build\setup.ps1"
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+[image-build] verify: verify.ps1
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\image-build\verify.ps1"
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content C:\ProgramData\ssh\ssh_host_*_key.pub"
+[image-build] seal (KEEP_SSH=no)
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/seal_windows.ps1 Administrator@192.0.2.10:C:/image-build/seal_windows.ps1
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File C:\image-build\seal_windows.ps1
+DRY-RUN: fake-cloud save vm-<run> example-lab-windows-abc1234-<minute> candidate
+[image-build] candidate: img-example-lab-windows-abc1234-<minute>
+DRY-RUN: fake-cloud destroy vm-<run>
+[image-build] proof (verify) of img-example-lab-windows-abc1234-<minute>: run <run> (expires <minute> UTC)
+DRY-RUN: fake-cloud prove <run> img-example-lab-windows-abc1234-<minute> image-build=<run> image-build-expires=<minute>
+[image-build] proof VM vm-<run> at Administrator@192.0.2.10
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 exit 0
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content C:\ProgramData\image-proof\result.txt"
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content C:\ProgramData\ssh\ssh_host_*_key.pub"
+DRY-RUN: tar -C <tmp>/course/labs/demo/payload -czf <tmp>/tmp/image-build.<random>/payload.tgz --exclude=packer --exclude=*.iso .
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "New-Item -ItemType Directory -Force -Path C:\image-build | Out-Null"
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <tmp>/tmp/image-build.<random>/payload.tgz Administrator@192.0.2.10:C:/image-build/payload.tgz
+DRY-RUN: scp -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 <image_build>/expand_payload.ps1 Administrator@192.0.2.10:C:/image-build/expand_payload.ps1
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Get-Command tar.exe -ErrorAction SilentlyContinue) { tar.exe -xzf C:\image-build\payload.tgz -C C:\image-build } else { & C:\image-build\expand_payload.ps1 -Archive C:\image-build\payload.tgz -Destination C:\image-build }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path C:\image-build\payload.tgz) { Remove-Item -Force C:\image-build\payload.tgz }; if (Test-Path C:\image-build\expand_payload.ps1) { Remove-Item -Force C:\image-build\expand_payload.ps1 }"
+[image-build] proof script: verify.ps1
+DRY-RUN: ssh -n -i <tmp>/tmp/image-build.<random>/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=15 -o LogLevel=ERROR -o ConnectTimeout=10 Administrator@192.0.2.10 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\image-build\verify.ps1"
+DRY-RUN: fake-cloud destroy vm-<run>
+[image-build] proof (verify) of img-example-lab-windows-abc1234-<minute> passed
+DRY-RUN: fake-cloud replicate img-example-lab-windows-abc1234-<minute>
+DRY-RUN: fake-cloud accept example-lab-windows-abc1234-<minute>
+[image-build] image accepted: proven-img-example-lab-windows-abc1234-<minute>
+DRY-RUN: append to <tmp>/course/coursework/deploy/image-build/BUILD-LOG.tsv: <date>	fake	proven-img-example-lab-windows-abc1234-<minute>	example-lab-windows-abc1234-<minute>	fake-base-id	labs/demo/recipe.env	abc1234	pass
+[image-build] templates.yaml lines for example-lab-windows-abc1234-<minute>:
+[image-build] time per step (h:mm:ss):
+[image-build]   <time>  resolve base
+[image-build]   <time>  start build VM
+[image-build]   <time>  upload payload
+[image-build]   <time>  setup pass 1/1
+[image-build]   <time>  verify
+[image-build]   <time>  read host keys
+[image-build]   <time>  seal
+[image-build]   <time>  save image
+[image-build]   <time>  destroy build VM
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: start VM
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: wait for SSH
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: leftovers
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: host keys
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: upload payload
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: verify.ps1
+[image-build]   <time>  proof of img-example-lab-windows-abc1234-<minute>: destroy VM
+[image-build]   <time>  copy image
+[image-build]   <time>  accept image
+[image-build]   <time>  write build log
+[image-build]   <time>  templates.yaml
+[image-build]   <time>  total
+
+fake: {image: proven-img-example-lab-windows-abc1234-<minute>, disk_gb: 20}

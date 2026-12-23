@@ -3,8 +3,9 @@
 #
 # Usage:
 #   build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR]
-#                  [--keep-on-failure] [--outputs DIR] <recipe.env> <backend>
-#   build_image.sh --check [--catalog-dir DIR] [--outputs DIR]
+#                  [--keep-on-failure] [--inputs DIR] [--outputs DIR]
+#                  <recipe.env> <backend>
+#   build_image.sh --check [--catalog-dir DIR] [--inputs DIR] [--outputs DIR]
 #                  <recipe.env> <backend>
 #   build_image.sh --reap <backend> [--dry-run]
 #
@@ -74,7 +75,11 @@
 # (and accepted, with a proof), a file IMAGE, which says what image the files
 # belong to, completes the directory. Without it they belong to none: a build that
 # ends before that removes them, and no build takes a directory that lacks it.
-# What the files hold is never printed.
+# A recipe that needs such files names them in INPUTS, and the IMAGE_PREFIX they
+# must come from in INPUTS_FROM. Its build takes the directory with --inputs,
+# copies the files before anything starts, and uploads them to build-inputs with
+# every upload of the payload. It changes nothing in the directory. What the files
+# hold is never printed.
 #
 # Inputs:
 #   config.env  next to this script, or $IMAGE_BUILD_CONFIG. Untracked: it
@@ -97,8 +102,10 @@
 #               boot proves the saved image, see "Proof"), PROOF_SCRIPT
 #               (VERIFY; the script a PROOF=verify runs, relative to
 #               PAYLOAD_DIR, for a VERIFY that cannot run in a finished
-#               image), OUTPUTS (names of the files it hands to a later build,
-#               see "Passing files between builds"). BASE_<BACKEND> is
+#               image), OUTPUTS (names of the files it hands to a later build),
+#               INPUTS and INPUTS_FROM (names of the files it takes from an
+#               earlier one, and that one's IMAGE_PREFIX; for all three see
+#               "Passing files between builds"). BASE_<BACKEND> is
 #               required for the backend named (BASE_AZURE only when
 #               building on azure).
 #               PAYLOAD_DIR is relative to the recipe; SETUP and VERIFY are
@@ -210,7 +217,8 @@ PROG="build_image.sh"
 RECIPE_REQUIRED=(IMAGE_PREFIX OS_FAMILY PAYLOAD_DIR SETUP VERIFY BASE_PROXMOX BASE_AWS BASE_GCP
                  DISK_GB AWS_INSTANCE_TYPE GCP_MACHINE_TYPE PVE_MEMORY_MB PVE_CORES)
 RECIPE_OPTIONAL=(SETUP_PASSES KEEP_SSH GCP_IMAGE_FAMILY AZURE_VM_SIZE AWS_DISK_GB GCP_DISK_GB AZURE_DISK_GB
-                 PAYLOAD_EXCLUDE LAB_VALUES PROOF PROOF_SCRIPT OUTPUTS)
+                 PAYLOAD_EXCLUDE LAB_VALUES PROOF PROOF_SCRIPT
+                 OUTPUTS INPUTS INPUTS_FROM)
 BACKEND_FUNCTIONS=(backend_check_config backend_resolve_base backend_start backend_save
                    backend_destroy backend_leftovers backend_destroy_id backend_templates_yaml)
 # What a backend also needs before a recipe may set PROOF.
@@ -274,6 +282,8 @@ CANDIDATE=0
 # 1 from the start of the save until the image is accepted: the exit trap
 # rejects it.
 UNDECIDED=0
+# The directory given with --inputs.
+INPUTS_DIR=""
 # The directory given with --outputs, and 1 while the exit trap has to remove it.
 OUTPUTS_DIR=""
 OUTPUTS_RESERVED=0
@@ -291,8 +301,8 @@ config_error() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
 usage() {
   cat >&2 <<'EOF'
 Usage: build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] [--keep-on-failure]
-                      [--outputs DIR] <recipe.env> <backend>
-       build_image.sh --check [--catalog-dir DIR] [--outputs DIR] <recipe.env> <backend>
+                      [--inputs DIR] [--outputs DIR] <recipe.env> <backend>
+       build_image.sh --check [--catalog-dir DIR] [--inputs DIR] [--outputs DIR] <recipe.env> <backend>
        build_image.sh --reap <backend> [--dry-run]
 EOF
   exit 2
@@ -670,11 +680,10 @@ remote_read() {
 }
 
 # Upload a directory's contents to /tmp/image-build (Linux) or C:\image-build
-# (Windows), minus PAYLOAD_EXCLUDE. Extracted as the SSH user, so the seal
-# script can be copied in later. Each remote step may be retried (upload_step),
-# so the extract leaves the archive for a retry to find, and only the next step
-# removes it. The retries stop at IMAGE_BUILD_SSH_WAIT_SECONDS or at the
-# build's expiry, whichever comes first.
+# (Windows), minus PAYLOAD_EXCLUDE, and the files INPUTS names, which no pattern
+# excludes. Extracted as the SSH user, so the seal script can be copied in later.
+# The retries of the steps stop at IMAGE_BUILD_SSH_WAIT_SECONDS or at the build's
+# expiry, whichever comes first.
 remote_upload() {
   local dir="$1" pattern excludes=() patterns=() deadline
   read -r -a patterns <<< "${PAYLOAD_EXCLUDE:-}"
@@ -683,6 +692,9 @@ remote_upload() {
     excludes+=("--exclude=$pattern")
   done
   mutate tar -C "$dir" -czf "$TMP_DIR/payload.tgz" ${excludes[@]+"${excludes[@]}"} .
+  if [ -n "${INPUTS:-}" ]; then
+    mutate tar -C "$TMP_DIR/inputs" -czf "$TMP_DIR/build-inputs.tgz" build-inputs
+  fi
   deadline=$((SECONDS + SSH_WAIT_SECONDS))
   [ "$deadline" -le "$BUILD_EXPIRY_DEADLINE" ] || deadline="$BUILD_EXPIRY_DEADLINE"
   if [ "$OS_FAMILY" = linux ]; then
@@ -690,9 +702,6 @@ remote_upload() {
     if [ -n "${OUTPUTS:-}" ]; then
       upload_step "$deadline" "create build-outputs" rssh "mkdir -p /tmp/image-build/build-outputs"
     fi
-    upload_step "$deadline" "copy payload.tgz" rscp "$TMP_DIR/payload.tgz" /tmp/image-build/payload.tgz
-    upload_step "$deadline" "extract payload.tgz" rssh "tar -xzf /tmp/image-build/payload.tgz -C /tmp/image-build"
-    upload_step "$deadline" "remove payload.tgz" rssh "rm -f /tmp/image-build/payload.tgz"
   else
     upload_step "$deadline" "create C:\\image-build" \
       remote_run 'New-Item -ItemType Directory -Force -Path C:\image-build | Out-Null'
@@ -700,15 +709,34 @@ remote_upload() {
       upload_step "$deadline" "create build-outputs" \
         remote_run 'New-Item -ItemType Directory -Force -Path C:\image-build\build-outputs | Out-Null'
     fi
-    upload_step "$deadline" "copy payload.tgz" rscp "$TMP_DIR/payload.tgz" C:/image-build/payload.tgz
+  fi
+  # Before the payload, which may hold a file with the name of this archive.
+  if [ -n "${INPUTS:-}" ]; then
+    upload_archive "$deadline" build-inputs.tgz
+  fi
+  upload_archive "$deadline" payload.tgz
+}
+
+# Copy archive $2 from the run's temporary directory into the payload directory,
+# extract it there and remove it, all before deadline $1. Each step may be retried
+# (upload_step), so the extract leaves the archive for a retry to find, and only
+# the next step removes it.
+upload_archive() {
+  local deadline="$1" archive="$2"
+  if [ "$OS_FAMILY" = linux ]; then
+    upload_step "$deadline" "copy $archive" rscp "$TMP_DIR/$archive" "/tmp/image-build/$archive"
+    upload_step "$deadline" "extract $archive" rssh "tar -xzf /tmp/image-build/$archive -C /tmp/image-build"
+    upload_step "$deadline" "remove $archive" rssh "rm -f /tmp/image-build/$archive"
+  else
+    upload_step "$deadline" "copy $archive" rscp "$TMP_DIR/$archive" "C:/image-build/$archive"
     # Windows Server 2016 and older have no tar.exe: expand_payload.ps1 then
     # extracts the archive with .NET. It is removed with the archive.
     upload_step "$deadline" "copy expand_payload.ps1" \
       rscp "$SCRIPT_DIR/expand_payload.ps1" C:/image-build/expand_payload.ps1
-    upload_step "$deadline" "extract payload.tgz" \
-      remote_run 'if (Get-Command tar.exe -ErrorAction SilentlyContinue) { tar.exe -xzf C:\image-build\payload.tgz -C C:\image-build } else { & C:\image-build\expand_payload.ps1 -Archive C:\image-build\payload.tgz -Destination C:\image-build }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
-    upload_step "$deadline" "remove payload.tgz" \
-      remote_run 'if (Test-Path C:\image-build\payload.tgz) { Remove-Item -Force C:\image-build\payload.tgz }; if (Test-Path C:\image-build\expand_payload.ps1) { Remove-Item -Force C:\image-build\expand_payload.ps1 }'
+    upload_step "$deadline" "extract $archive" \
+      remote_run 'if (Get-Command tar.exe -ErrorAction SilentlyContinue) { tar.exe -xzf C:\image-build\'"$archive"' -C C:\image-build } else { & C:\image-build\expand_payload.ps1 -Archive C:\image-build\'"$archive"' -Destination C:\image-build }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+    upload_step "$deadline" "remove $archive" \
+      remote_run 'if (Test-Path C:\image-build\'"$archive"') { Remove-Item -Force C:\image-build\'"$archive"' }; if (Test-Path C:\image-build\expand_payload.ps1) { Remove-Item -Force C:\image-build\expand_payload.ps1 }'
   fi
 }
 
@@ -1034,6 +1062,46 @@ check_payload_names() {
   found="$(find "$PAYLOAD_PATH" -mindepth 1 -maxdepth 1 \( -iname build-inputs -o -iname build-outputs \))"
   [ -z "$found" ] \
     || config_error "the payload may not hold $PAYLOAD_DIR/${found##*/}: the builder makes build-inputs and build-outputs itself"
+}
+
+# Copy what INPUTS names from INPUTS_DIR to the run's temporary directory, from
+# where every upload takes it: the directory may change or go away during a build.
+# Stop unless a finished build of INPUTS_FROM on this backend wrote the directory,
+# and every file is whole.
+read_inputs() {
+  local dir="${INPUTS_DIR%/}" written image name file copy size
+  local pattern=$'^image=([a-z0-9-]+)\nbackend=([a-z0-9_-]+)\ncommit=[0-9a-f]{7}(-dirty)?$'
+  [ -d "$dir/" ] || config_error "--inputs $INPUTS_DIR is not a directory"
+  if [ ! -f "$dir/IMAGE" ] || [ -L "$dir/IMAGE" ]; then
+    config_error "--inputs $dir has no IMAGE file, so it is not the --outputs directory of a build that finished"
+  fi
+  written="$(head -c 1024 <"$dir/IMAGE")" || config_error "--inputs: cannot read $dir/IMAGE"
+  [[ "$written" =~ $pattern ]] || config_error "--inputs: $dir/IMAGE is not what a build writes"
+  image="${BASH_REMATCH[1]}"
+  [ "${BASH_REMATCH[2]}" = "$BACKEND_ARG" ] \
+    || config_error "--inputs $dir is from image $image on ${BASH_REMATCH[2]}, not on $BACKEND_ARG"
+  if [[ "$image" != "$INPUTS_FROM"-* ]] || ! [[ "${image#"$INPUTS_FROM"-}" =~ ^[0-9a-f]{7}-[0-9]{12}$ ]]; then
+    config_error "--inputs $dir is from image $image, not from an image of $INPUTS_FROM (INPUTS_FROM)"
+  fi
+  log "inputs from $image"
+  make_tmp_dir
+  (umask 077; mkdir -p "$TMP_DIR/inputs/build-inputs")
+  for name in $INPUTS; do
+    file="$dir/$name"
+    copy="$TMP_DIR/inputs/build-inputs/$name"
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+      config_error "--inputs: $file is missing"
+    fi
+    if [ ! -f "$file" ] || [ -L "$file" ]; then
+      config_error "--inputs: $file is not a regular file"
+    fi
+    # One byte more than allowed tells a file that is too large, whatever its size.
+    (umask 077; head -c "$((HANDOVER_MAX_BYTES + 1))" <"$file" >"$copy") || config_error "--inputs: cannot read $file"
+    size="$(($(wc -c <"$copy")))"
+    [ "$size" -gt 0 ] || config_error "--inputs: $file is empty"
+    [ "$size" -le "$HANDOVER_MAX_BYTES" ] || config_error "--inputs: $file is larger than $HANDOVER_MAX_BYTES bytes"
+    log "input $name: $size bytes"
+  done
 }
 
 # Make OUTPUTS_DIR absolute, without symlinks, and stop unless this build can
@@ -1589,6 +1657,10 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || usage
       CATALOG_DIR="$2"
       shift ;;
+    --inputs)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      INPUTS_DIR="$2"
+      shift ;;
     --outputs)
       [ $# -ge 2 ] && [ -n "$2" ] || usage
       OUTPUTS_DIR="$2"
@@ -1621,7 +1693,7 @@ if [ "$CHECK" = 1 ]; then
 fi
 if [ -n "$REAP_BACKEND" ]; then
   [ "${#POSITIONAL[@]}" -eq 0 ] && [ "$ALLOW_DIRTY" = 0 ] && [ -z "$CATALOG_DIR" ] && [ "$CHECK" = 0 ] \
-    && [ "$KEEP_ON_FAILURE" = 0 ] && [ -z "$OUTPUTS_DIR" ] || usage
+    && [ "$KEEP_ON_FAILURE" = 0 ] && [ -z "$INPUTS_DIR" ] && [ -z "$OUTPUTS_DIR" ] || usage
   reap "$REAP_BACKEND"
   exit $?
 fi
@@ -1707,9 +1779,21 @@ done
 if [ -n "${OUTPUTS:-}" ]; then
   [ -n "$OUTPUTS_DIR" ] || config_error "recipe $RECIPE_ARG sets OUTPUTS; name the directory for its files with --outputs DIR"
   check_file_list OUTPUTS
-  check_payload_names
 elif [ -n "$OUTPUTS_DIR" ]; then
   config_error "--outputs: recipe $RECIPE_ARG does not set OUTPUTS, so it has no files to hand over"
+fi
+if [ -n "${INPUTS:-}" ]; then
+  [ -n "${INPUTS_FROM:-}" ] || config_error "recipe $RECIPE_ARG sets INPUTS but not INPUTS_FROM, the IMAGE_PREFIX of the image they come from"
+  [[ "$INPUTS_FROM" =~ ^[a-z][a-z0-9-]*$ ]] || config_error "INPUTS_FROM must be the IMAGE_PREFIX of another recipe (got '$INPUTS_FROM')"
+  [ -n "$INPUTS_DIR" ] || config_error "recipe $RECIPE_ARG needs files from a build of $INPUTS_FROM; name the --outputs directory of that build with --inputs DIR"
+  check_file_list INPUTS
+elif [ -n "${INPUTS_FROM:-}" ]; then
+  config_error "recipe $RECIPE_ARG sets INPUTS_FROM but not INPUTS, the files to take"
+elif [ -n "$INPUTS_DIR" ]; then
+  config_error "--inputs: recipe $RECIPE_ARG does not set INPUTS, so it takes no files"
+fi
+if [ -n "${INPUTS:-}${OUTPUTS:-}" ]; then
+  check_payload_names
 fi
 
 # --- source revision and names ------------------------------------------------
@@ -1778,6 +1862,10 @@ if [ -n "$CATALOG_DIR" ] && [ "$DRY_RUN" = 0 ]; then
     || config_error "--catalog-dir: $CATALOG_DIR/$IMAGE_PREFIX.json is not a pending image entry"
 fi
 
+if [ -n "${INPUTS:-}" ]; then
+  read_inputs
+fi
+
 # --- backend and config ------------------------------------------------------------
 
 load_backend "$BACKEND_ARG"
@@ -1796,7 +1884,7 @@ done
 
 # --- build -----------------------------------------------------------------------
 
-make_tmp_dir
+[ -n "$TMP_DIR" ] || make_tmp_dir
 if [ "$CHECK" = 1 ]; then
   log "checking $IMAGE_BUILD_RECIPE@$IMAGE_BUILD_COMMIT on $BACKEND"
 else

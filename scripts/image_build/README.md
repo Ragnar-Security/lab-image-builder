@@ -12,8 +12,9 @@ image IDs or keys. Those go in `config.env`, which is untracked.
 ## What it does
 
 ```
-build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] [--keep-on-failure] <recipe.env> <backend>
-build_image.sh --check [--catalog-dir DIR] <recipe.env> <backend>
+build_image.sh [--dry-run] [--allow-dirty] [--catalog-dir DIR] [--keep-on-failure]
+               [--inputs DIR] [--outputs DIR] <recipe.env> <backend>
+build_image.sh --check [--catalog-dir DIR] [--inputs DIR] [--outputs DIR] <recipe.env> <backend>
 build_image.sh --reap <backend> [--dry-run]
 ```
 
@@ -45,7 +46,9 @@ build_image.sh --reap <backend> [--dry-run]
 
 With `PROOF=verify` or `PROOF=boot` in the recipe, the build VM is destroyed
 right after the save, and a copy of the saved image must boot and pass before
-steps 9 to 11: see "Proof: boot the saved image".
+steps 9 to 11: see "Proof: boot the saved image". A build can also take files
+from an earlier build and hand files to a later one: see "Pass files between
+builds".
 
 A trap destroys the build VM on every exit, including an error, Ctrl-C,
 SIGTERM and SIGHUP, in any phase (start, SSH wait, upload, setup, verify,
@@ -194,6 +197,8 @@ you are `Administrator`.
   `IMAGE_BUILD_TTL_MINUTES` from its start, not from the failure. On a cloud it
   costs money until then, and `--reap` has to be run: nothing runs it by itself.
   To be rid of the VM sooner, delete it on the platform.
+- A kept VM still holds the files the build took with `--inputs`, and those it
+  would have handed over.
 - In every other case the VM is destroyed as without the option: after a signal
   (Ctrl-C included), when the seal or the save fails, when no VM answered over
   SSH, when the key cannot be stored, and when nobody reads stderr any more, so
@@ -207,8 +212,8 @@ reaped). Everything else, including every `DRY-RUN:` line, goes to stderr.
 | Exit | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a problem that the checks before the build found (see "Check a recipe before you build it"), a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
-| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an `IMAGE_BUILD_LOG_DIR` that is no writable directory, an invalid image name, a config that sets a recipe key, or a config the backend's `backend_check_config` rejects. |
+| 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a problem that the checks before the build found (see "Check a recipe before you build it"), a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, an output that is missing or cannot be read, outputs that could not be completed (the image is good and logged then), no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
+| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an `IMAGE_BUILD_LOG_DIR` that is no writable directory, an invalid image name, a config that sets a recipe key, an `--inputs` or `--outputs` directory that is refused (see "Pass files between builds"), or a config the backend's `backend_check_config` rejects. |
 | 129, 130, 143 | Hung up (HUP), interrupted (INT) or terminated (TERM); the trap still ran |
 
 ### Image names and the build log
@@ -363,6 +368,9 @@ Values arrive exactly as written, spaces, quotes and globs included.
 | `LAB_VALUES` | no | `yes` or `no` (default `no`). `yes` installs the per-deployment values receiver before setup and has the seal check it; see "Per-deployment values" in the top-level `README.md`. |
 | `PROOF` | no | `verify`, `boot` or `off` (default `off`). Boots a copy of the saved image before the build counts as done. Proxmox only so far. See "Proof: boot the saved image". |
 | `PROOF_SCRIPT` | no | Script that `PROOF=verify` runs in the copy, relative to `PAYLOAD_DIR` (default: the `VERIFY` script). Allowed only with `PROOF=verify`. |
+| `OUTPUTS` | no | Names of the files this build hands to a later one. Needs `--outputs DIR`. See "Pass files between builds". |
+| `INPUTS` | no | Names of the files this build takes from an earlier one. Needs `INPUTS_FROM` and `--inputs DIR`. |
+| `INPUTS_FROM` | no | `IMAGE_PREFIX` of the recipe that `INPUTS` come from. |
 
 All of the keys marked "yes" must be set for every backend, even one you are
 not building on; the unused keys are just not read. The recipe must set the
@@ -405,7 +413,8 @@ Windows. Setup and verify run as root (Linux, through `sudo`) or in PowerShell
   run, and runs neither.
 - **Ubuntu clears `/tmp` at boot.** If `/tmp/image-build` has vanished, the
   core uploads the payload again before the next setup pass and before verify.
-  Do not depend on state written under `/tmp` surviving a reboot.
+  Do not depend on state written under `/tmp` surviving a reboot. That includes
+  `build-outputs`: write outputs after the last reboot, or in the verify script.
 - **The payload never ships.** Setup, verify (which holds solve steps) and any
   tarballs are deleted by the seal. The seal exits 1 if it finds them still
   present, and the build then saves nothing.
@@ -517,6 +526,110 @@ expires.
 A backend must know how to prove an image. Proxmox does; AWS, GCP and Azure
 refuse a recipe with `PROOF=verify` or `boot` (exit 2, before anything
 starts).
+
+## Pass files between builds
+
+Some images only work together: a server that joins the domain of another
+image's domain controller needs a secret that exists only once that controller
+has been built. One build can hand such files to a later one, without a person
+copying them and without git. Nothing prints what is in them.
+
+The first recipe names the files, and one of its scripts writes them to
+`build-outputs`, a directory that the builder makes in the payload directory:
+
+```bash
+# dc/recipe.env (the other keys as usual)
+IMAGE_PREFIX=example-dc
+OUTPUTS='join.env ca.crt'
+```
+
+```bash
+# dc/payload/verify.sh, which runs in the payload directory
+printf 'JOIN_SECRET=%s\n' "$secret" > build-outputs/join.env
+cp /etc/ssl/example/ca.crt build-outputs/
+```
+
+The second recipe names the files it needs and the `IMAGE_PREFIX` they must come
+from. Its scripts find them in `build-inputs`:
+
+```bash
+# server/recipe.env
+IMAGE_PREFIX=example-server
+INPUTS=join.env
+INPUTS_FROM=example-dc
+```
+
+```bash
+# server/payload/setup.sh
+. build-inputs/join.env
+```
+
+One command then builds both, unattended:
+
+```bash
+build_image.sh --outputs ~/handover/example-1 dc/recipe.env proxmox \
+  && build_image.sh --inputs ~/handover/example-1 server/recipe.env proxmox
+```
+
+Both recipes can be in one repo: the build log that the first build writes does
+not make the repo dirty for the second.
+
+**Keep the directory.** It is needed again to rebuild only the second image, for
+as long as the first image is in use: a new build of the first image makes new
+files. Any number of builds may use one directory, of the same recipe or of
+several, each with the files it names; a build changes nothing in it. The
+directory is as secret as the files in it: only its owner can read it, and nothing
+deletes it for you.
+
+| | Linux | Windows |
+|---|---|---|
+| Write outputs to | `/tmp/image-build/build-outputs/` | `C:\image-build\build-outputs\` |
+| Read inputs from | `/tmp/image-build/build-inputs/` | `C:\image-build\build-inputs\` |
+
+Both are in the payload directory, so the seal deletes them with it, and a proof
+looks for them in the image.
+
+**Names.** `OUTPUTS` and `INPUTS` hold file names, separated by spaces: letters,
+digits, `.`, `_` and `-`, starting with a letter or digit. No paths, no name
+twice (upper and lower case count as the same), and not `IMAGE`. A payload of a
+recipe with one of these keys may not have a `build-inputs` or `build-outputs` of
+its own.
+
+**`--outputs DIR`.** `DIR` must not exist, the directory it goes in must, and it
+may not be inside the recipe's repo. The build creates it before it starts a VM.
+After verify, and before the seal, it reads the files as root or Administrator.
+Each must be there, be a regular file (no link), and have 1 byte to 1 MiB, or the
+build fails, before anything is saved. In a proof the script may write the files
+again; those are not read.
+
+The files are complete once `DIR` has a file `IMAGE`, which the build writes when
+the image is saved and, with `PROOF`, accepted:
+
+```
+image=example-dc-abc1234-202601311200
+backend=proxmox
+commit=abc1234
+```
+
+A build that fails or is stopped before that removes `DIR`: files without an image
+are of no use to anyone. It removes only what it wrote. After a `kill -9`, `DIR`
+stays without `IMAGE`; delete it by hand. If `DIR` cannot be completed although the
+image is good (a full disk, a file deleted during a long proof), the image is
+logged and printed as usual, and the build says that it has no usable outputs and
+exits 1. Then build the image again to get them.
+
+**`--inputs DIR`.** The build copies the files when it starts and does not look at
+`DIR` again. It uploads them with every upload of the payload, so they are there
+after a reboot that cleared `/tmp`, and in a proof with `PROOF=verify`.
+`PAYLOAD_EXCLUDE` does not apply to them. The build refuses to start (exit 2) if
+`DIR` has no `IMAGE`, if that names an image of another prefix than `INPUTS_FROM`
+or another backend, or if a file is missing, empty, larger than 1 MiB or not a
+regular file.
+
+A recipe with one of the keys needs the option that goes with it, and the option
+needs the key; anything else is refused with exit 2. `--check` and `--dry-run`
+want them too, check the same things, and create nothing. One recipe may have both
+`INPUTS` and `OUTPUTS`.
 
 ## Host SSH: `KEEP_SSH`
 

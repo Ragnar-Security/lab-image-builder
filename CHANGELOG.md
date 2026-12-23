@@ -155,6 +155,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   complete even when a signal ended the build. Off by default.
 - Every build ends with a table on stderr of how long each step took, with the
   step that failed marked.
+- One build can hand named files to later builds, for example a secret that two
+  images share. A recipe with `OUTPUTS` writes them to `build-outputs`, and
+  `--outputs DIR` puts them in a private directory, which is complete only once
+  the image is good. A recipe with `INPUTS` and `INPUTS_FROM` finds them in
+  `build-inputs` when it is built with `--inputs DIR`; a directory that is
+  incomplete, from another image or from another backend is refused before
+  anything starts. Contents are never printed. Recipes without the keys build as
+  before. See "Pass files between builds" in `scripts/image_build/README.md`.
 
 ### Changed
 

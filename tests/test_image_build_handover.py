@@ -280,6 +280,16 @@ def test_directory_put_in_its_place_is_left_alone(tmp_path, save):
     assert f"left {handover} as it is" in result.stderr, result.stderr
 
 
+def test_file_put_in_the_way_is_not_overwritten(tmp_path):
+    handover = tmp_path / "handover"
+    env, recipe = _vm_env(tmp_path, 'echo one > build-outputs/one; cp build-outputs/one build-outputs/two',
+                          f'echo mine > "{handover}/two"', OUTPUTS="one two")
+    result = _build(env, "--outputs", handover, recipe, "fake")
+    assert result.returncode == 1, result.stderr
+    assert "backend_save" not in _calls(tmp_path)
+    assert _files(handover) == {"two": b"mine\n"}
+
+
 def test_directory_made_during_the_checks_is_left_alone(tmp_path):
     env, recipe, handover = _producer(tmp_path)
     cloud = tmp_path / "bin" / "fake-cloud"
@@ -768,10 +778,10 @@ def _record(tmp_path: Path) -> str:
             env, recipe = _build_env(sub, os_family, PROOF="verify", PAYLOAD_EXCLUDE="packer *.iso")
             result = _build(env, *options, recipe, "fake")
             assert result.returncode == 0, result.stderr
-            # How long a step took, and whether the cleanup took a second.
-            stderr = re.sub(r"\d+:\d\d:\d\d", "<time>", re.sub(r".*  cleanup\n", "", result.stderr))
-            record += [f"# {os_family} {' '.join(options)}".rstrip(), _calls(sub), stderr, result.stdout]
-            record[1:] = [_normalised(text, sub) for text in record[1:]]
+            text = _normalised("\n".join([_calls(sub), result.stderr, result.stdout]), sub)
+            # Nor how long a step took, or whether the cleanup took a second.
+            text = re.sub(r"\b\d+:\d\d:\d\d\b", "<time>", re.sub(r".*  cleanup\n", "", text))
+            record.append(f"# {os_family} {' '.join(options)}".rstrip() + "\n" + text)
     return "\n".join(record)
 
 

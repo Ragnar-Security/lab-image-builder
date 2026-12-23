@@ -48,6 +48,11 @@ scripts/image_build/build_image.sh --dry-run path/to/recipe.env aws
 scripts/image_build/build_image.sh path/to/recipe.env aws
 # If it fails, --keep-on-failure leaves the VM up for you to look at.
 
+# One build can hand files, such as a join secret, to the next: "Pass files
+# between builds" in the runbook.
+scripts/image_build/build_image.sh --outputs ~/handover/1 path/to/first.env aws \
+  && scripts/image_build/build_image.sh --inputs ~/handover/1 path/to/second.env aws
+
 # Remove expired build VMs a killed build left behind.
 scripts/image_build/build_image.sh --reap aws --dry-run
 scripts/image_build/build_image.sh --reap aws

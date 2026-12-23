@@ -66,21 +66,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG="${IMAGE_BUILD_CONFIG:-$SCRIPT_DIR/config.env}"
+# shellcheck source=proxmox_base_common.sh
+source "$SCRIPT_DIR/proxmox_base_common.sh"
 
-APPLY=0
 RELEASE=2404
 IMAGE=""
 IMAGE_URL=""
 IMAGE_SHA256=""
 SHA_GIVEN=0
 SNIPPETS=local
-VMID=""
-DATE="$(date -u +%Y%m%d)"
 DISK=20G
-
-die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-say() { printf '%s\n' "$*" >&2; }
 
 while [ $# -gt 0 ]; do
     case "$1" in

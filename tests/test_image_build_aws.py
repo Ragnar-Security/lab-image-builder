@@ -133,9 +133,10 @@ elif op == ["describe-images"] and "--image-ids" in opts:
     ami = one("--image-ids")
     if query == "Images[0].RootDeviceName":
         print(os.environ.get("FAKE_AWS_ROOT_DEVICE", "/dev/sda1"))
-    elif query == "Images[0].BlockDeviceMappings[?Ebs].[DeviceName, Ebs.VolumeSize]":
-        print(os.environ.get("FAKE_AWS_ROOT_DEVICE", "/dev/sda1") + "\t8")
-        # FAKE_AWS_EXTRA_VOLUMES="<device>:<GiB> ...": the AMI's data volumes.
+    elif query == "Images[0].BlockDeviceMappings[?Ebs].[DeviceName, Ebs.VolumeSize, Ebs.DeleteOnTermination]":
+        print(os.environ.get("FAKE_AWS_ROOT_DEVICE", "/dev/sda1") + "\t8\tTrue")
+        # FAKE_AWS_EXTRA_VOLUMES="<device>:<GiB>:<True|False> ...": the AMI's
+        # data volumes, and whether it deletes each on termination.
         for extra in os.environ.get("FAKE_AWS_EXTRA_VOLUMES", "").split():
             print(extra.replace(":", "\t"))
     elif query == "Images[0].State":
@@ -311,7 +312,7 @@ def test_aws_run_instances_tags_and_network(tmp_path):
 
 def test_aws_every_volume_the_ami_maps_is_deleted_on_termination(tmp_path):
     env, recipe = _aws_env(tmp_path)
-    env["FAKE_AWS_EXTRA_VOLUMES"] = "/dev/sdf:100 xvdg:16"
+    env["FAKE_AWS_EXTRA_VOLUMES"] = "/dev/sdf:100:False xvdg:16:True"
     result = _build(env, recipe, "aws")
     assert result.returncode == 0, result.stderr
     run = _only(tmp_path, "run-instances")["opts"]
@@ -321,10 +322,15 @@ def test_aws_every_volume_the_ami_maps_is_deleted_on_termination(tmp_path):
         {"DeviceName": "xvdg", "Ebs": {"VolumeSize": 16, "DeleteOnTermination": True}}]
     # No volume is looked up or deleted on its own.
     assert not any("volume" in op for op in _ops(tmp_path)), _ops(tmp_path)
+    # The image is not made with the build's setting, but with the base's.
+    image = _only(tmp_path, "create-image")["opts"]
+    assert json.loads(image["--block-device-mappings"][0]) == [
+        {"DeviceName": "/dev/sdf", "Ebs": {"DeleteOnTermination": False}},
+        {"DeviceName": "xvdg", "Ebs": {"DeleteOnTermination": True}}]
 
     # An answer that is not a list of volumes launches nothing.
     env, recipe = _aws_env(tmp_path / "unreadable")
-    env["FAKE_AWS_EXTRA_VOLUMES"] = "/dev/sdf:None"
+    env["FAKE_AWS_EXTRA_VOLUMES"] = "/dev/sdf:None:False"
     result = _build(env, recipe, "aws")
     assert result.returncode == 1 and "cannot read the EBS volumes" in result.stderr, result.stderr
     assert "run-instances" not in _ops(tmp_path / "unreadable")
@@ -353,6 +359,7 @@ def test_aws_order_save_and_templates(tmp_path):
         < calls.index("aws ec2 create-image")
     image = _only(tmp_path, "create-image")["opts"]
     assert image["--instance-id"] == [INSTANCE]
+    assert "--block-device-mappings" not in image  # The base maps only its root.
     name = image["--name"][0]
     assert re.fullmatch(r"example-lab-linux-abc1234-\d{12}", name)
     specs = json.loads(image["--tag-specifications"][0])
@@ -917,6 +924,10 @@ def test_real_cli_linux_build(tmp_path, ec2_stub):
     (image,) = _actions(ec2_stub, "CreateImage")
     iid = next(iter(ec2_stub.instances))
     assert image["InstanceId"] == iid
+    # The AMI's data volume outlives its instances, as the base's did.
+    assert image["BlockDeviceMapping.1.DeviceName"] == "/dev/sdf"
+    assert image["BlockDeviceMapping.1.Ebs.DeleteOnTermination"] == "false"
+    assert "BlockDeviceMapping.2.DeviceName" not in image
     assert image["TagSpecification.1.ResourceType"] == "image"
     assert image["TagSpecification.2.ResourceType"] == "snapshot"
     assert image["TagSpecification.1.Tag.1.Key"] == "image-build-recipe"

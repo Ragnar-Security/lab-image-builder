@@ -1010,9 +1010,10 @@ then copy it to the replica node with `sync_template.sh`.
 
 The build runs one instance from the newest available AMI matching `BASE_AWS`,
 in `AWS_BUILD_SUBNET_ID`, with a public IPv4 address, IMDSv2 required, and a
-`DISK_GB` (or `AWS_DISK_GB`) gp3 root volume. Every EBS volume of the instance
-is deleted on termination: the root, and any other volume the base AMI maps,
-whatever the AMI says (the image keeps those volumes, with that setting). The
+`DISK_GB` (or `AWS_DISK_GB`) gp3 root volume. Every EBS volume of the build
+instance is deleted on termination: the root, and any other volume the base AMI
+maps, whatever the AMI says. The image keeps those other volumes with the base
+AMI's own setting. The
 builder never looks for volumes to delete. The key goes in as
 user data: on Linux, cloud-init creates `builder` with passwordless sudo and the
 key; on Windows, EC2Launch runs a script that installs OpenSSH Server, writes

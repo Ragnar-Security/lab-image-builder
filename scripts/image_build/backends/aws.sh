@@ -16,9 +16,10 @@
 # The build instance and its volumes carry exactly image-build=<run ID> and
 # image-build-expires=<yyyymmddhhmm UTC>. Every EBS volume the launch creates,
 # including any the base AMI maps besides its root, is deleted when the
-# instance is terminated, so no cleanup looks for volumes. The image and its
-# snapshots carry image-build-recipe and image-build-commit instead: the
-# product never expires.
+# instance is terminated, so no cleanup looks for volumes. The image maps
+# those extra volumes with the base AMI's own setting, not the build's. The
+# image and its snapshots carry image-build-recipe and image-build-commit
+# instead: the product never expires.
 
 # The config keys this backend reads (the core imports only these).
 BACKEND_CONFIG_PREFIX=AWS_
@@ -169,8 +170,12 @@ backend_resolve_base() {
   printf '%s\n' "$id"
 }
 
+# create-image's block device mappings for the base's extra volumes (JSON
+# entries, comma-separated); set by backend_start, empty when it maps none.
+_AWS_IMAGE_MAPPINGS=""
+
 backend_start() {
-  local base="$2" pubkey_file="$3" pubkey root volumes device size mappings specs user_data iid host
+  local base="$2" pubkey_file="$3" pubkey root volumes device size delete mappings specs user_data iid host
   local key_re='^ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._:-]+)?$'
   [[ "$AWS_INSTANCE_TYPE" =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]] \
     || die "aws: AWS_INSTANCE_TYPE must look like t3.small (got '$AWS_INSTANCE_TYPE')"
@@ -186,15 +191,19 @@ backend_start() {
   # An AMI's other volumes keep the AMI's own DeleteOnTermination, false
   # unless its maker set it, and would outlive the build. An entry that names
   # an AMI's device overrides that device; its snapshot still comes from the
-  # AMI, so the entry repeats only the size.
-  capture volumes query "$root"$'\t'"${AWS_DISK_GB:-$DISK_GB}" \
+  # AMI, so the entry repeats only the size. create-image would copy the
+  # build's setting into the new AMI, whose users may count on the base's, so
+  # the base's is kept for it.
+  _AWS_IMAGE_MAPPINGS=""
+  capture volumes query "$root"$'\t'"${AWS_DISK_GB:-$DISK_GB}"$'\tTrue' \
     aws ec2 describe-images --region "$AWS_BUILD_REGION" --image-ids "$base" \
-    --query 'Images[0].BlockDeviceMappings[?Ebs].[DeviceName, Ebs.VolumeSize]' --output text
-  while IFS=$'\t' read -r device size; do
-    [[ "$device" =~ ^[A-Za-z0-9/._-]+$ && "$size" =~ ^[1-9][0-9]*$ ]] \
+    --query 'Images[0].BlockDeviceMappings[?Ebs].[DeviceName, Ebs.VolumeSize, Ebs.DeleteOnTermination]' --output text
+  while IFS=$'\t' read -r device size delete; do
+    [[ "$device" =~ ^[A-Za-z0-9/._-]+$ && "$size" =~ ^[1-9][0-9]*$ && "$delete" =~ ^(True|False)$ ]] \
       || die "aws: cannot read the EBS volumes $base maps (got '$volumes')"
     if [ "$device" != "$root" ]; then
       mappings+=",{\"DeviceName\":\"$device\",\"Ebs\":{\"VolumeSize\":$size,\"DeleteOnTermination\":true}}"
+      _AWS_IMAGE_MAPPINGS+="${_AWS_IMAGE_MAPPINGS:+,}{\"DeviceName\":\"$device\",\"Ebs\":{\"DeleteOnTermination\":${delete,,}}}"
     fi
   done <<< "$volumes"
 
@@ -243,12 +252,15 @@ backend_start() {
 # create-image reboots the instance (the default) so the file systems are
 # consistent, then the AMI is waited on until available.
 backend_save() {
-  local name="$1" specs ami state round=1
+  local name="$1" specs ami state round=1 mappings=()
+  if [ -n "$_AWS_IMAGE_MAPPINGS" ]; then
+    mappings=(--block-device-mappings "[$_AWS_IMAGE_MAPPINGS]")
+  fi
   specs="$(_aws_tag_specs "image snapshot" \
     image-build-recipe "$IMAGE_BUILD_RECIPE" image-build-commit "$IMAGE_BUILD_COMMIT")"
   ami="$(mutate aws ec2 create-image --region "$AWS_BUILD_REGION" \
     --instance-id "$BUILD_VM_ID" --name "$name" --tag-specifications "$specs" \
-    --query ImageId --output text)"
+    ${mappings[@]+"${mappings[@]}"} --query ImageId --output text)"
   if [ "$DRY_RUN" = 1 ]; then
     ami=ami-dryrunimage
   fi

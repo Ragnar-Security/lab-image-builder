@@ -128,7 +128,7 @@ Every build runs the same checks before it starts a VM.
 
 | Backend | What is checked |
 |---|---|
-| Proxmox | `DISK_GB` equals the base template's disk; a VMID pair is free; both nodes answer over SSH; `PVE_STORAGE` is active on `PVE_NODE` and `PVE_REPLICA_STORAGE` on `PVE_REPLICA_NODE`; for a recipe with `PROOF`, `PVE_BUILD_BRIDGE` exists on `PVE_REPLICA_NODE`. |
+| Proxmox | `DISK_GB` equals the base template's disk; a VMID pair is free; `PVE_NODE` has `PVE_STORAGE` and `PVE_REPLICA_NODE` has `PVE_REPLICA_STORAGE`, both enabled there; for a recipe with `PROOF`, `PVE_BUILD_BRIDGE` exists on `PVE_REPLICA_NODE`. Only a warning: a storage that the cluster does not record as `available`, and a `PVE_REPLICA_NODE` that does not answer over SSH. |
 | AWS | The subnet and the security group exist; the subnet's zone offers `AWS_INSTANCE_TYPE`; the root disk is not smaller than the snapshot of the base's root volume. |
 | GCP | The subnet exists in the zone's region; `GCP_MACHINE_TYPE` exists in the zone; the boot disk is not smaller than the base image. |
 | Azure | Nothing more than the base. |
@@ -162,9 +162,13 @@ the last line names it again with the exit code:
 **A saved log.** Set `IMAGE_BUILD_LOG_DIR` to an existing directory, and every
 build also writes its stderr to `<run ID>.log` in it. The run ID is the build's,
 which its first line shows. The log is complete when the build has ended, also
-when a signal ended it or when whatever read stderr is gone. It is off by
-default, and only its owner can read the file, because it holds whatever the
-recipe's scripts print. Choose a directory outside the recipe's repo: a log in
+when a signal ended it or when whatever read stderr is gone. Two exceptions: a
+log that cannot be written (a full disk, a file system that does not answer)
+stays short, which holds up neither the build nor its cleanup, and is reported;
+and what the platform's tools print during the cleanup, such as the command that
+deletes a rejected image, goes to stderr only. The log is off by default, and
+only its owner can read the file, because it holds whatever the recipe's scripts
+print. Choose a directory outside the recipe's repo: a log in
 it makes the repo dirty, and the next build refuses that. Nothing deletes old
 logs. `--dry-run`, `--check` and `--reap` write none.
 
@@ -177,7 +181,10 @@ reached leaves the VM running:
 
 The build then prints the `ssh` command to log in, jump host included, the time
 at which the VM expires, and the `--reap` command that destroys it from then on.
-The exit code is still 1. On Linux, `builder` has passwordless `sudo`; on Windows
+Run that one with the same config and credentials as the build. If the VM no
+longer answers over SSH, for example because it never came back from a reboot,
+it is kept all the same: the build says so, and the platform's console is the
+way in. The exit code is still 1. On Linux, `builder` has passwordless `sudo`; on Windows
 you are `Administrator`.
 
 - The VM's key moves to `~/.image-build/kept/<run ID>/key` (directory 0700, file

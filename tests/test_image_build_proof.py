@@ -15,7 +15,7 @@ import pytest
 
 from tests.test_image_build import (
     BUILD, FAKE_BACKENDS, IMAGE_BUILD, LOG_CALL, SIGNAL_RC, _append, _build, _build_env, _build_log, _calls,
-    _remote_commands, _tool, _wait_for)
+    _remote_commands, _still_running, _tool, _wait_for)
 from tests.test_image_build_hangs import _signal_when_hung
 from tests.test_proof_open import _image, _keys, _result
 
@@ -401,6 +401,42 @@ def test_signal_during_proof_with_a_log_and_no_reader_of_stderr(tmp_path, sig):
     (log,) = logs.iterdir()
     assert re.fullmatch(rf"\[image-build\] FAILED during proof of img-\S+: prove\.sh \(exit {SIGNAL_RC[sig]}\); "
                         r"no image was recorded", log.read_text().splitlines()[-1])
+
+
+@pytest.mark.parametrize("signalled", [True, False], ids=["TERM", "no-signal"])
+def test_stalled_log_holds_up_neither_build_nor_cleanup(tmp_path, signalled):
+    # The log is a pipe here that nobody reads, like a file on a file system that
+    # has stopped answering. The proof script prints more than any pipe holds.
+    env, recipe = _proof_env(tmp_path, PROOF_SCRIPT="prove.sh")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env["IMAGE_BUILD_LOG_DIR"] = str(logs)
+    _tool(tmp_path / "bin", "mkfifo", f'''PATH=/usr/bin:/bin
+mkfifo "$@"
+for log in "{logs}"/*.log; do rm "$log" && mkfifo "$log"; done
+''')
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace("#!/bin/sh\n", f'''#!/bin/sh
+case "$*" in *prove.sh*)
+  echo "$0 $*" >> "$CALL_LOG"
+  : > "{tmp_path}/hung"; PATH=/usr/bin:/bin
+  yes "a line of a long log" | head -c 300000
+  exec sleep {30 if signalled else 0} ;;
+esac
+'''))
+    if not signalled:
+        result = _build(env, recipe, "fake")
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert _steps(tmp_path)[-1] == "accept" and result.stdout.startswith("fake: {image: ")
+        assert "is not complete" in result.stderr
+        return
+    rc, stderr, elapsed = _signal_when_hung(tmp_path, env, [recipe, "fake"], signal.SIGTERM)
+    assert rc == 143, stderr[-2000:]
+    assert elapsed < 20, elapsed
+    assert _steps(tmp_path)[-2:] == ["destroy", "reject"]
+    _assert_no_vm_left(tmp_path)
+    assert "is not complete" in stderr, stderr[-2000:]
+    assert _still_running(tmp_path) == ""
 
 
 # --- refusals and dry run -----------------------------------------------------------

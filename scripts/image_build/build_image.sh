@@ -46,7 +46,8 @@
 # to ~/.image-build/kept/<run ID>/key, and an image under proof is rejected as
 # ever. Everything else is cleaned up as without the option: after a signal, in
 # the seal or the save, when no VM answered, and when the key cannot be stored or
-# the way in cannot be printed. --reap destroys a kept VM once it has expired.
+# the way in cannot be printed. A VM that has stopped answering since is kept, and
+# the notice says so. --reap destroys a kept VM once it has expired.
 #
 # Stdout carries only the templates.yaml lines (or, for --reap, the reaped
 # IDs); everything else goes to stderr. A build ends with the time each step took.
@@ -218,15 +219,23 @@ SETUP_REBOOT_RC=100
 # KILLs it, and how long it lets backend_destroy run before it KILLs that.
 CHILD_STOP_SECONDS="${IMAGE_BUILD_CHILD_STOP_SECONDS:-20}"
 DESTROY_TIMEOUT_SECONDS="${IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS:-900}"
-# How long the end of a build waits for the log's last lines to be written.
+# How long the end of a build waits for each part of finishing the log.
 LOG_STOP_SECONDS=5
+# How long a VM that is to be kept gets to answer over SSH once more.
+KEEP_PROBE_SECONDS=15
 
 DRY_RUN=0
 CHECK=0
 QUERY_LIVE=0
 CHILD_PID=""
 WATCHDOG_PID=""
-LOG_PID=""
+# 1 while stderr goes to the log too, and what does that. See start_log.
+LOG_ON=0
+LOG_TEE_PID=""
+LOG_COPY_PID=""
+# What the cleanup printed, for the log, and 1 once nobody reads stderr.
+CLEANUP_TEXT=""
+STDERR_GONE=0
 TMP_DIR=""
 STARTED=0
 DESTROYED=0
@@ -383,23 +392,44 @@ checked() {
 # The run's own temporary directory; the exit trap removes it.
 make_tmp_dir() { TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/image-build.XXXXXX")"; }
 
-# From here on, write stderr to LOG_FILE as well. The writer outlives every signal
-# that stops the build, so that the log has the cleanup in it too, and it goes on
-# when the reader of stderr is gone (tee then drops that output). The builder and
-# all it runs write to a pipe that always has a reader. See stop_log.
+# From here on, stderr also goes to LOG_FILE. Nothing the builder does waits for
+# the file system of that log, which may be slow or stop answering: stderr is a
+# pipe to a tee, which writes to the original stderr (descriptor 4) and to a file
+# in the run's temporary directory (descriptor 5), and copy_log follows that file.
+# The tee outlives every signal that stops the build, and the reader of stderr.
+# See stop_log for the end.
 start_log() {
   LOG_FILE="$LOG_DIR/$RUN_ID.log"
-  (umask 077; : >"$LOG_FILE") || config_error "cannot write $LOG_FILE (IMAGE_BUILD_LOG_DIR)"
+  # Never a file that is there already. The chmod is for a directory whose default
+  # ACL gives new files to others, whatever the umask.
+  if ! (umask 077; set -C; : >"$LOG_FILE") || ! chmod 600 "$LOG_FILE"; then
+    config_error "cannot create $LOG_FILE (IMAGE_BUILD_LOG_DIR)"
+  fi
+  : >"$TMP_DIR/log"
   mkfifo "$TMP_DIR/stderr"
-  # Opened for both reading and writing first: opening one end alone waits for
-  # the other, for ever if a signal ended the writer of the log before that.
-  exec 3<>"$TMP_DIR/stderr" 4<"$TMP_DIR/stderr"
+  exec 4>&2 5<"$TMP_DIR/log"
+  LOG_ON=1
+  copy_log 2>/dev/null &
+  LOG_COPY_PID=$!
+  # Open for reading and writing first: opening one end alone waits for the other.
+  exec 3<>"$TMP_DIR/stderr"
   (
     trap '' HUP INT TERM PIPE
-    exec tee -a "$LOG_FILE" <&4 >&2 3>&- 4<&-
+    exec tee -a "$TMP_DIR/log" <"$TMP_DIR/stderr" >&4 3>&- 4>&- 5<&-
   ) &
-  LOG_PID=$!
-  exec 2>"$TMP_DIR/stderr" 3>&- 4<&-
+  LOG_TEE_PID=$!
+  exec 2>"$TMP_DIR/stderr" 3>&-
+}
+
+# Append what reaches the temporary log to LOG_FILE, until the builder is gone.
+copy_log() {
+  # With a position of its own in the file.
+  exec 4>&- 5<"$TMP_DIR/log"
+  while kill -0 "$$"; do
+    cat <&5 >>"$LOG_FILE"
+    sleep 1
+  done
+  cat <&5 >>"$LOG_FILE"
 }
 
 # Format a Unix time as UTC yyyymmddhhmm (GNU date, then BSD date).
@@ -956,7 +986,11 @@ prove_image() {
 # (an SSH session relaying a remote command's output) write nowhere instead of
 # failing on the dead pipe.
 cleanup_log() {
-  log "$@" || exec 2>/dev/null
+  CLEANUP_TEXT+="[image-build] $*"$'\n'
+  if ! log "$@"; then
+    STDERR_GONE=1
+    exec 2>/dev/null
+  fi
 }
 
 # Kill process $2 and everything under it with signal $1, children first (a
@@ -1031,27 +1065,45 @@ destroy_vm() {
 }
 
 # Leave the VM running for --keep-on-failure: move its key out of the temporary
-# directory, to where the operator finds it. Fails, with no key left behind, if
-# that is not possible, or if nobody reads stderr: then the VM has to go, because
-# nobody could log in to it, or would know of it.
+# directory, to where the operator finds it, and say how to log in. The VM is kept
+# (KEPT_DIR is set) only once all of that has been written to stderr. If the key
+# cannot be stored or nobody reads stderr, this fails and leaves no key behind:
+# the VM has to go, because nobody could log in to it, or would know of it.
 KEPT_DIR=""
 keep_vm() {
-  local dir="$HOME/.image-build/kept/$RUN_ID"
-  log "keeping VM $BUILD_VM_ID (--keep-on-failure)" || return 1
-  if ! (umask 077 && mkdir -p "$dir" && chmod 700 "$dir" && mv "$TMP_DIR/key" "$dir/key" && chmod 600 "$dir/key"); then
+  local parent="${HOME:-}/.image-build/kept" dir notice
+  dir="$parent/$RUN_ID"
+  cleanup_log "to be kept (--keep-on-failure): VM $BUILD_VM_ID; seeing whether it still answers over SSH"
+  # Not -p for the run's own directory: one that is there is not this run's.
+  if [ -z "${HOME:-}" ] || ! (umask 077; mkdir -p "$parent" && mkdir "$dir"); then
+    cleanup_log "WARNING: could not keep the key of VM $BUILD_VM_ID in $dir, so the VM is not kept either"
+    return 1
+  fi
+  if ! chmod 700 "$dir" || ! mv "$TMP_DIR/key" "$dir/key" || ! chmod 600 "$dir/key"; then
     rm -rf "$dir"
     cleanup_log "WARNING: could not keep the key of VM $BUILD_VM_ID in $dir, so the VM is not kept either"
     return 1
   fi
+  # The value of its -i, see ssh_setup.
+  SSH_OPTS[1]="$dir/key"
+  ssh -n "${SSH_OPTS[@]}" -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT" "$SSH_TARGET" "exit 0" >/dev/null 2>&1 &
+  bounded_wait "$!" "$KEEP_PROBE_SECONDS"
+  notice="$(kept_notice "$dir" "$BOUNDED_RC")"
+  if [ "$STDERR_GONE" = 1 ] || ! printf '%s\n' "$notice" >&2; then
+    rm -rf "$dir"
+    cleanup_log "nobody reads stderr, so VM $BUILD_VM_ID is not kept"
+    return 1
+  fi
+  CLEANUP_TEXT+="$notice"$'\n'
   KEPT_DIR="$dir"
 }
 
-# How to log in to the kept VM, and when and how it goes away. The SSH command is
-# the one the build used, with the key where it is now.
-print_kept_vm() {
-  local name path reap="" expires="$BUILD_EXPIRES_UTC"
-  # The value of its -i, see ssh_setup.
-  SSH_OPTS[1]="$KEPT_DIR/key"
+# How to log in to the VM whose key is in $1, and when and how it goes away. The
+# SSH command is the one the build used, with the key where it is now; $2 is what
+# it exited with just before.
+kept_notice() {
+  local name path login reap="" expires="$BUILD_EXPIRES_UTC" lines
+  login="  ssh$(printf ' %q' "${SSH_OPTS[@]}" "$SSH_TARGET")"
   # What the reap needs from this build's environment, wherever it is run.
   for name in IMAGE_BUILD_CONFIG IMAGE_BUILD_BACKENDS_DIR; do
     path="${!name:-}"
@@ -1061,14 +1113,18 @@ print_kept_vm() {
     fi
   done
   reap+="$(printf '%q --reap %q' "$SCRIPT_DIR/$PROG" "$BACKEND")"
-  cleanup_log "VM $BUILD_VM_ID is kept. To log in:"
-  cleanup_log "  ssh$(printf ' %q' "${SSH_OPTS[@]}" "$SSH_TARGET")"
-  if [ "$CANDIDATE" = 1 ] && [ -n "$IMAGE_ID" ]; then
-    cleanup_log "It runs a copy of image $IMAGE_NAME, which is kept too (see above)."
+  if [ "$2" -eq 0 ]; then
+    lines=("VM $BUILD_VM_ID is kept. To log in:" "$login")
+  else
+    lines=("VM $BUILD_VM_ID is kept, but SSH to it does not answer. Look at it on the console of its platform ($BACKEND). Should SSH come back:" "$login")
   fi
-  cleanup_log "It expires at ${expires:0:4}-${expires:4:2}-${expires:6:2} ${expires:8:2}:${expires:10:2} UTC. This destroys it after that:"
-  cleanup_log "  $reap"
-  cleanup_log "Its key stays until you delete it: rm -r $(printf '%q' "$KEPT_DIR")"
+  if [ "$CANDIDATE" = 1 ] && [ -n "$IMAGE_ID" ]; then
+    lines+=("It runs a copy of image $IMAGE_NAME, which is kept too, marked as failed (see below).")
+  fi
+  lines+=("It expires at ${expires:0:4}-${expires:4:2}-${expires:6:2} ${expires:8:2}:${expires:10:2} UTC. This destroys it after that:"
+          "  $reap"
+          "Its key stays until you delete it: rm -r $(printf '%q' "$1")")
+  printf '[image-build] %s\n' "${lines[@]}"
 }
 
 # One row of the table below: $1 seconds, $2 what they were spent on.
@@ -1098,14 +1154,32 @@ print_timings() {
   timing_row "$SECONDS" "total"
 }
 
-# Wait until the log holds everything written so far: close the pipe, whose
-# writer then ends. Something that outlived its kill may hold it open, hence
-# the bound.
+# Finish the log: wait for what the build wrote, then append what LOG_FILE does
+# not have yet, and the cleanup's lines. It comes last and every wait is bounded,
+# so a log that cannot be written costs seconds, and never the cleanup.
 stop_log() {
-  [ -n "$LOG_PID" ] || return 0
-  exec 2>/dev/null
-  bounded_wait "$LOG_PID" "$LOG_STOP_SECONDS"
-  LOG_PID=""
+  [ "$LOG_ON" = 1 ] || return 0
+  if [ -n "$LOG_TEE_PID" ]; then
+    # It ends once nothing has the pipe open. Something that outlived its kill may.
+    bounded_wait "$LOG_TEE_PID" "$LOG_STOP_SECONDS"
+  fi
+  if [ -n "$LOG_COPY_PID" ]; then
+    kill_tree TERM "$LOG_COPY_PID"
+    bounded_wait "$LOG_COPY_PID" "$LOG_STOP_SECONDS"
+  fi
+  finish_log 2>/dev/null &
+  bounded_wait "$!" "$LOG_STOP_SECONDS"
+  if [ "$BOUNDED_RC" -ne 0 ]; then
+    log "WARNING: $LOG_FILE is not complete: it could not be written to the end"
+  fi
+}
+
+# By size: copy_log may have been stopped anywhere.
+finish_log() {
+  local have
+  have="$(wc -c <"$LOG_FILE")" \
+    && tail -c "+$((have + 1))" <&5 >>"$LOG_FILE" \
+    && printf '%s' "$CLEANUP_TEXT" >>"$LOG_FILE"
 }
 
 # The EXIT trap, entered at most once. Further signals are ignored from here
@@ -1117,11 +1191,16 @@ stop_log() {
 # runs for at most DESTROY_TIMEOUT_SECONDS; an image that was being saved or
 # proven is marked as failed, within the same bound. With --keep-on-failure, a
 # failure that is no signal may leave the VM, and its key, instead (keep_vm).
+# All of it writes to the original stderr, as in a build without a log, so that
+# the log can hold up none of it; stop_log adds the cleanup's lines at the end.
 cleanup() {
   local rc=$? trap_start=$SECONDS
   trap '' INT TERM HUP PIPE
   trap - EXIT
   set +e
+  if [ "$LOG_ON" = 1 ]; then
+    exec 2>&4
+  fi
   if [ -n "$WATCHDOG_PID" ]; then
     # TERM, which this one does not ignore: bash reports a KILLed job.
     kill_tree TERM "$WATCHDOG_PID"
@@ -1171,17 +1250,14 @@ cleanup() {
       cleanup_log "WARNING: could not mark image $IMAGE_NAME as failed; do not use it, and delete it by hand"
     fi
   fi
-  if [ -n "$KEPT_DIR" ]; then
-    print_kept_vm
-  fi
   print_timings "$trap_start" "$rc"
   if [ "$rc" -ne 0 ] && [ "$STEP" != startup ]; then
     if [ "$LOGGED" = 1 ]; then
-      cleanup_log "FAILED during $STEP (exit $rc), after image $IMAGE_ID was saved and logged"
       # An interrupt during the pending write never reached its own rerun hint.
       if [ "$STEP" = "write pending catalog entry" ] && [ -n "${entry_args+x}" ]; then
         cleanup_log "Rerun: $(printf '%q ' "${writer[@]}" "${entry_args[@]}")"
       fi
+      cleanup_log "FAILED during $STEP (exit $rc), after image $IMAGE_ID was saved and logged"
     else
       cleanup_log "FAILED during $STEP (exit $rc); no image was recorded"
     fi

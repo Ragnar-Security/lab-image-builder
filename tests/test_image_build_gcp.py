@@ -101,8 +101,15 @@ if cmd == ("compute", "images", "describe-from-family"):
 elif cmd == ("compute", "networks", "subnets") and name == "describe":
     if fmt != "value(name)" or opt("--region") != "us-east1":
         fail("fake gcloud: unexpected subnet read", 2)
-    look_up("subnet", "regions/us-east1/subnetworks/" + args[4].rsplit("/", 1)[-1])
-    print(args[4].rsplit("/", 1)[-1])
+    # A path names its project and region itself. FAKE_GCP_SUBNET is the one
+    # subnet there is.
+    path = args[4] if "/" in args[4] else "projects/%s/regions/%s/subnetworks/%s" % (project, opt("--region"), args[4])
+    if "subnet" in denied:
+        look_up("subnet", path)
+    if "subnet" in missing or path != os.environ.get("FAKE_GCP_SUBNET", "projects/%s/regions/us-east1/subnetworks/%s" % (project, "build-subnet-fake")):
+        fail("ERROR: (gcloud.compute.networks.subnets.describe) Could not fetch resource:\n"
+             " - The resource '%s' was not found" % path)
+    print(path.rsplit("/", 1)[-1])
 elif cmd == ("compute", "machine-types", "describe"):
     if fmt != "value(name)":
         fail("fake gcloud: unexpected format " + str(fmt), 2)
@@ -318,7 +325,12 @@ def test_check_without_an_answer_does_not_refuse(tmp_path, keys, extra):
 def test_subnet_given_as_a_path_is_checked(tmp_path):
     path = "projects/network-project/regions/us-east1/subnetworks/shared"
     env, recipe = _gcp_env(tmp_path, config={"GCP_BUILD_SUBNET": path})
-    assert _build(env, "--check", recipe, "gcp").returncode == 0
+    env["FAKE_GCP_SUBNET"] = path
+    result = _build(env, "--check", recipe, "gcp")
+    assert result.returncode == 0 and "WARNING" not in result.stderr, result.stderr
+    # In the network's project, not the build's: the path goes in whole.
+    assert (f"gcloud compute networks subnets describe {path} --project {PROJECT} --region us-east1 "
+            "--format value(name)") in _gcloud(_calls(tmp_path))
     env["FAKE_GCP_MISSING"] = "subnet"
     result = _build(env, "--check", recipe, "gcp")
     assert result.returncode == 1 and f"subnet {path} in us-east1 does not exist" in result.stderr, result.stderr

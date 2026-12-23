@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_image_build import BUILD, SIGNAL_RC, _build_env, _keep_env, _wait_for
+from tests.test_image_build import BUILD, SIGNAL_RC, _build_env, _keep_env, _still_running, _wait_for
 from tests.test_image_build_aws import INSTANCE, _aws_env
 from tests.test_image_build_azure import _azure_env
 from tests.test_image_build_gcp import _gcp_env
@@ -97,6 +97,38 @@ def test_keep_on_failure_still_destroys_on_a_signal(tmp_path, sig):
     assert "fake-cloud destroy vm-" in (tmp_path / "calls.log").read_text()
     assert not kept.exists()
     assert list((tmp_path / "tmp").iterdir()) == []
+
+
+def test_signal_during_the_catalog_write_ends_with_the_failure(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    rc, stderr, _ = _signal_when_hung(tmp_path, _hang(tmp_path, env, "python3", r"images_entry.py\ /"),
+                                      ["--catalog-dir", pending, recipe, "fake"], signal.SIGTERM)
+    assert rc == 143, stderr
+    lines = stderr.splitlines()
+    assert lines[-1].startswith("[image-build] FAILED during write pending catalog entry (exit 143), after"), stderr
+    assert lines[-2].startswith("[image-build] Rerun: python3 "), stderr
+
+
+def test_log_copy_ends_with_a_killed_builder(tmp_path):
+    env, recipe = _build_env(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env["IMAGE_BUILD_LOG_DIR"] = str(logs)
+    env = _hang(tmp_path, env, "ssh", "setup.sh")
+    ssh = tmp_path / "hang" / "ssh"
+    ssh.write_text(ssh.read_text().replace(": >", "echo $$ >"))
+    rc, _, _ = _signal_when_hung(tmp_path, env, [recipe, "fake"], signal.SIGKILL)
+    assert rc == -signal.SIGKILL
+    # The command it left behind still had stderr open.
+    os.kill(int((tmp_path / "hung").read_text()), signal.SIGKILL)
+    # What was written until then is there, and nothing goes on writing.
+    left = [line for line in _still_running(tmp_path).splitlines() if "build_image.sh" in line or "tee " in line]
+    subprocess.run(["pkill", "-KILL", "-f", str(tmp_path)])
+    assert left == []
+    (log,) = logs.iterdir()
+    assert "setup pass 1/1: setup.sh" in log.read_text()
 
 
 def test_signal_during_a_hung_check_stops_the_build(tmp_path):

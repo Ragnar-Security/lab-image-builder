@@ -133,6 +133,10 @@ a lost node can leave one: delete it by hand once its run is over.
   it. If the run fails, it moves its own backup there if that is complete, and
   the next run offers it.
 
+It ends with the `templates.yaml` lines for the two templates.
+`SYNC_TEMPLATE_CANDIDATE=1` in the environment leaves them out: the builder
+sets it while an image with `PROOF` has not passed yet.
+
 ## Tests
 
 The tests run every backend against fake CLIs; they reach no host or cloud.

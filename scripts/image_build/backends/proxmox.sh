@@ -496,9 +496,15 @@ _pve_set_ssh() {
   BUILD_SSH_JUMP="root@$PVE_HOST"
 }
 
-# Copy template $1 to the replica node as VMID $2.
+# Copy template $1 to the replica node as VMID $2. The script is told of a
+# candidate, so that it does not offer the copy for use.
 _pve_copy_to_replica() {
-  mutate bash "$_PVE_SYNC" "$PVE_HOST" "$1" "$PVE_REPLICA_HOST" "$PVE_REPLICA_STORAGE" "$2" </dev/null >&2
+  local as_candidate=()
+  if [ "$CANDIDATE" = 1 ]; then
+    as_candidate=(env SYNC_TEMPLATE_CANDIDATE=1)
+  fi
+  mutate ${as_candidate[@]+"${as_candidate[@]}"} \
+    bash "$_PVE_SYNC" "$PVE_HOST" "$1" "$PVE_REPLICA_HOST" "$PVE_REPLICA_STORAGE" "$2" </dev/null >&2
 }
 
 # --- contract -------------------------------------------------------------------
@@ -642,6 +648,11 @@ qm template $v' >&2 || rc=$?
     capture saved query 0 _pve_is_saved "$vmid" || saved=unknown
     if [ "$saved" = 1 ]; then
       BUILD_VM_ID=""
+      if [ "$CANDIDATE" = 1 ]; then
+        # Not one to finish by hand: it has not been proven. backend_reject
+        # marks it and says how to delete it.
+        die "proxmox: 'qm template $vmid' reported failure (exit $rc), but VM $vmid is now a template; it is neither proven nor logged"
+      fi
       die "proxmox: 'qm template $vmid' reported failure (exit $rc), but VM $vmid is now a template; it is neither replicated nor logged: delete it on $PVE_NODE (qm destroy $vmid) or finish the save by hand"
     fi
     die "proxmox: 'qm template $vmid' failed (exit $rc); this run's VM $vmid is not known to be a template"

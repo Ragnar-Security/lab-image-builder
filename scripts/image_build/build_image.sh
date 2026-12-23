@@ -1339,7 +1339,11 @@ STEP="save image"
 UNDECIDED="$CANDIDATE"
 backend_save "$IMAGE_NAME"
 [ -n "$IMAGE_ID" ] || die "backend_save set no IMAGE_ID"
-log "image: $IMAGE_ID"
+if [ "$CANDIDATE" = 1 ]; then
+  log "candidate: $IMAGE_ID"
+else
+  log "image: $IMAGE_ID"
+fi
 
 if [ "$PROOF" != off ]; then
   STEP="destroy build VM"

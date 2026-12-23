@@ -1302,6 +1302,32 @@ def test_reject_marks_a_template_that_still_has_its_build_tags(tmp_path, extra):
     assert _delete_lines(result) == [("pve-host.invalid", "8000")]
 
 
+def test_unproven_copy_is_not_offered(tmp_path):
+    # The copy exists before its own proof has run: neither the copy's script
+    # nor the build may tell anyone to use it.
+    offer = "Update your templates.yaml"
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PROOF_FAILS_ON"] = "pve2"
+    result = _build(env, recipe, "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert "Sync Complete!" in result.stderr
+    assert offer not in result.stderr and "template_locations" not in result.stderr, result.stderr
+    assert "[image-build] candidate: pve:8000\n" in result.stderr and "[image-build] image: " not in result.stderr
+
+    # Without a proof, both are as they were.
+    env, recipe = _pve_env(tmp_path / "off", _cluster())
+    result = _build(env, recipe, "proxmox")
+    assert offer in result.stderr and "[image-build] image: pve:8000,pve2:8500\n" in result.stderr
+
+
+def test_unclear_conversion_of_a_candidate_is_not_to_be_finished_by_hand(tmp_path):
+    env, recipe = _proof_env(tmp_path)
+    env["FAKE_PVE_TEMPLATE_RC"] = "255"
+    result = _build(env, recipe, "proxmox")
+    assert "VM 8000 is now a template" in result.stderr, result.stderr
+    assert "by hand" not in result.stderr, result.stderr
+
+
 def test_reject_without_a_template(tmp_path):
     # Nothing was saved, and the build VM is gone: nothing to name.
     env, recipe = _proof_env(tmp_path)
@@ -1549,6 +1575,15 @@ def test_sync_template_fixed_target_vmid(tmp_path):
     assert result.returncode == 1, result.stdout
     assert "already in use" in result.stdout
     assert not any(c.startswith(("vzdump", "qmrestore")) for c in _pve_cmds(tmp_path / "used"))
+
+
+def test_sync_template_of_a_candidate_offers_nothing(tmp_path):
+    result, _pve2 = _sync(tmp_path / "candidate", *SYNC_ARGS, "8501", SYNC_TEMPLATE_CANDIDATE="1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "New template:  VMID 8501" in result.stdout
+    assert "templates.yaml" not in result.stdout and "template_locations" not in result.stdout, result.stdout
+    result, _pve2 = _sync(tmp_path / "plain", *SYNC_ARGS, "8501")
+    assert "Update your templates.yaml with:" in result.stdout
 
 
 # A dump of 8002 that another run left behind: in the shared dump directory,

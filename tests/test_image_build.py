@@ -1605,6 +1605,25 @@ def test_reap_destroys_each_leftover(tmp_path):
     assert "backend_start" not in calls
 
 
+def test_reap_of_an_incomplete_list(tmp_path):
+    # The backend listed two leftovers, then failed (a node did not answer):
+    # those two are reaped, and the exit code says the list was not complete.
+    env, _ = _build_env(tmp_path)
+    env["FAKE_LEFTOVERS"] = "vm-a vm-b"
+    cloud = tmp_path / "bin" / "fake-cloud"
+    cloud.write_text(cloud.read_text() + '[ "$1" != leftovers ] || exit 1\n')
+    result = _build(env, "--reap", "fake")
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.splitlines() == ["destroyed vm-a", "destroyed vm-b"]
+    assert "the list of leftovers is not complete" in result.stderr
+
+    # Nothing listed: nothing to go on.
+    env.pop("FAKE_LEFTOVERS")
+    result = _build(env, "--reap", "fake")
+    assert result.returncode == 1 and result.stdout == ""
+    assert "nothing was reaped" in result.stderr
+
+
 def test_reap_dry_run_destroys_nothing(tmp_path):
     env, _recipe = _build_env(tmp_path)
     env["FAKE_LEFTOVERS"] = "vm-old-1 vm-old-2"

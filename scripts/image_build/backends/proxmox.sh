@@ -138,6 +138,9 @@ elif mode == "inrange":
                     if r.get("type") == "qemu" and r.get("node") == node
                     and int(r.get("template") or 0) == 0 and lo <= vmid(r) <= hi):
         print(v)
+elif mode == "nodeof":
+    # The node that holds a VMID, or an empty line.
+    print(next((str(r.get("node")) for r in load() if vmid(r) == int(args[0])), ""))
 elif mode == "saved":
     # The VM is a template and still carries this run's tag.
     cfg = load()
@@ -277,20 +280,40 @@ _pve_guest_ip() {
   done
 }
 
+# On both nodes: a proof of the replica runs on the replica node. The build
+# node lists the whole cluster, but each config is read on the node that holds
+# the VM, as the destroy will read it. Whatever fails ends the list, so the
+# build node's leftovers, listed first, do not depend on the other node.
 _pve_leftovers() {
-  local now ids vmid cfg rc
+  local now resources sides=(build) side ids vmid cfg rc
   now="$(_pve_now)"
-  ids="$(_pve_resources | _pve_py inrange "$PVE_NODE" "$_PVE_BLOCK_MIN" "$_PVE_LEFTOVER_MAX")"
-  for vmid in $ids; do
-    cfg="$(_pve_config "$vmid")"
-    rc=0
-    printf '%s' "$cfg" | _pve_py expired "$now" || rc=$?
-    case "$rc" in
-      0) printf '%s\n' "$vmid" ;;
-      1) ;;
-      *) return "$rc" ;;
-    esac
+  _pve_use_node build
+  resources="$(_pve_resources)"
+  if [ "$PVE_REPLICA_NODE" != "$PVE_NODE" ]; then
+    sides+=(replica)
+  fi
+  for side in "${sides[@]}"; do
+    _pve_use_node "$side"
+    ids="$(printf '%s' "$resources" | _pve_py inrange "$(_pve_here NODE)" "$_PVE_BLOCK_MIN" "$_PVE_LEFTOVER_MAX")"
+    for vmid in $ids; do
+      cfg="$(_pve_config "$vmid")" || {
+        echo "proxmox: cannot read the config of VM $vmid on $(_pve_here NODE)" >&2
+        return 1
+      }
+      rc=0
+      printf '%s' "$cfg" | _pve_py expired "$now" || rc=$?
+      case "$rc" in
+        0) printf '%s\n' "$vmid" ;;
+        1) ;;
+        *) return "$rc" ;;
+      esac
+    done
   done
+}
+
+# The node that holds VMID $1, or nothing.
+_pve_node_of() {
+  _pve_resources | _pve_py nodeof "$1"
 }
 
 # --- mutations ----------------------------------------------------------------
@@ -717,15 +740,21 @@ backend_leftovers() {
   query "" _pve_leftovers
 }
 
+# A VMID is unique in the cluster, so the ID alone says which node it is on.
 backend_destroy_id() {
-  local now cfg rc=0 expired
+  local now node cfg rc=0 expired
   _pve_guard_vmid "$1" "$_PVE_LEFTOVER_MAX"
+  _pve_use_node build
+  node="$(query "$PVE_NODE" _pve_node_of "$1")"
+  if [ "$node" != "$PVE_NODE" ] && [ "$node" = "$PVE_REPLICA_NODE" ]; then
+    _pve_use_node replica
+  fi
   now="$(_pve_now)"
   cfg="$(query '{"description": "image-build=ib-000000000000-0000 image-build-expires=000000000000"}' \
     _pve_config "$1")"
   printf '%s' "$cfg" | _pve_py expired "$now" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "proxmox: VM $1 is not a tagged, expired build VM on $PVE_NODE; not destroyed" >&2
+    echo "proxmox: VM $1 is not a tagged, expired build VM on $(_pve_here NODE); not destroyed" >&2
     return 1
   fi
   # Re-checked on the node, in the destroy command itself: one image-build tag

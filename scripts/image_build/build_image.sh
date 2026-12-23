@@ -109,7 +109,9 @@
 #                               before it was recorded, what carries this
 #                               run's tag).
 #   backend_leftovers           one ID per line, tagged and expired build VMs
-#                               only. Must read through `query`.
+#                               only. Must read through `query`. If it fails
+#                               after listing some, --reap destroys those and
+#                               exits 1.
 #   backend_destroy_id <id>     re-checks the tag (through `query`), then
 #                               destroys (through `mutate`).
 #   backend_templates_yaml <image_id>  prints the templates.yaml lines.
@@ -1022,7 +1024,13 @@ reap() {
   capture ids backend_leftovers
   drc=$?
   set -e
-  [ "$drc" -eq 0 ] || die "backend_leftovers failed (exit $drc); nothing was reaped"
+  if [ "$drc" -ne 0 ]; then
+    [ -n "$ids" ] || die "backend_leftovers failed (exit $drc); nothing was reaped"
+    # Each ID is checked again before its destroy, so those listed are safe to
+    # reap; what one unreachable node holds must not keep the rest running.
+    log "backend_leftovers failed (exit $drc): the list of leftovers is not complete; reaping what it listed"
+    failed=1
+  fi
   if [ -z "$ids" ]; then
     log "nothing to reap on $BACKEND"
     return 0

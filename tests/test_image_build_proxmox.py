@@ -1369,6 +1369,59 @@ exec "{tmp_path}/bin/ssh" "$@"
     assert all(state[v]["description"].startswith("image-failed=") for v in copies)
 
 
+BOTH_NODES = {
+    "8003": _guest("pve", "build", status="running", description=EXPIRED),
+    "8004": _guest("pve2", "proof", status="running", description=EXPIRED_16),
+    "8005": _guest("pve2", "live-proof", status="running", description=UNEXPIRED),
+    "8501": _guest("pve2", "replica", template=1, description=EXPIRED),
+    "8502": _guest("pve2", "untagged", description="image-candidate=example-lab-linux-abc1234-202601010000"),
+}
+
+
+def test_reap_covers_both_nodes(tmp_path):
+    env, _recipe = _pve_env(tmp_path, _cluster(**BOTH_NODES))
+    result = _build(env, "--reap", "proxmox", "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["would destroy 8003", "would destroy 8004"]
+    assert _destroys(tmp_path) == []
+
+    result = _build(env, "--reap", "proxmox")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["destroyed 8003", "destroyed 8004"]
+    assert [(n, w[1], w[2]) for n, w in _rows(tmp_path) if w[:2] in (["qm", "stop"], ["qm", "destroy"])] == [
+        ("pve", "stop", "8003"), ("pve", "destroy", "8003"), ("pve2", "stop", "8004"), ("pve2", "destroy", "8004")]
+    assert set(_state(tmp_path)) == {*_cluster(), "8005", "8501", "8502"}
+
+
+def test_reap_reports_an_unreachable_replica_node(tmp_path):
+    env, _recipe = _pve_env(tmp_path, _cluster(**BOTH_NODES))
+    env["FAKE_PVE_UNREACHABLE"] = "pve2"
+    result = _build(env, "--reap", "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.splitlines() == ["destroyed 8003"]
+    assert "pve2" in result.stderr
+    assert set(_state(tmp_path)) == {*_cluster(), "8004", "8005", "8501", "8502"}
+
+
+def test_reap_goes_on_when_one_config_on_the_replica_node_is_unreadable(tmp_path):
+    # A VM listed there that is gone when it is read: what was listed before it
+    # is reaped, and the exit code says the list was not complete.
+    env, _recipe = _pve_env(tmp_path, _cluster(**BOTH_NODES))
+    env["FAKE_PVE_FAIL"] = "pve2 pvesh get /nodes/pve2/qemu/8005/config"
+    result = _build(env, "--reap", "proxmox")
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.splitlines() == ["destroyed 8003", "destroyed 8004"]
+
+
+def test_reap_with_one_node_for_both_roles(tmp_path):
+    env, _recipe = _pve_env(tmp_path, _cluster(**{"8003": BOTH_NODES["8003"]}))
+    Path(env["IMAGE_BUILD_CONFIG"]).write_text(
+        PVE_CONFIG.replace("NODE=pve2", "NODE=pve").replace("pve2-host.invalid", "pve-host.invalid"))
+    result = _build(env, "--reap", "proxmox")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["destroyed 8003"]
+
+
 # --- sync_template.sh -------------------------------------------------------------
 
 

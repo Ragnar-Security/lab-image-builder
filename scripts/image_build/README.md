@@ -192,14 +192,14 @@ recipe sets those.
 
 | Backend | Key | Meaning |
 |---|---|---|
-| Proxmox | `PVE_HOST` | Address of the build node. Reached as root over SSH, key auth. Also the jump host to the build VM. |
+| Proxmox | `PVE_HOST` | Address of the build node. Reached as root over SSH, key auth. Also the jump host to every build and proof VM, on either node, so it needs an address in the build network. |
 | Proxmox | `PVE_NODE` | Node that runs the build VM: your cluster's node name. Lowercase letters, digits and `-` only, as `templates.yaml` takes it; checked before the build. Set it explicitly: `build_image.sh` has built-in fallbacks (`pve`, `pve2`) that match no real cluster. |
 | Proxmox | `PVE_REPLICA_NODE` | Node that receives the template copy: your cluster's second node name. Same rule as `PVE_NODE`; set it explicitly. |
 | Proxmox | `PVE_REPLICA_HOST` | Address of the replica node. |
 | Proxmox | `PVE_STORAGE` | Storage for the build VM's disk on `PVE_NODE`. |
 | Proxmox | `PVE_REPLICA_STORAGE` | Storage for the replica template. |
 | Proxmox | `PVE_BUILD_BRIDGE` | Bridge of the provisioning network (has internet). For a recipe with `PROOF`, it must exist on `PVE_REPLICA_NODE` too. |
-| Proxmox | `PVE_BUILD_VLAN` | VLAN tag of that network, 1-4094. For a recipe with `PROOF`, VMs on both nodes must get an address on it. |
+| Proxmox | `PVE_BUILD_VLAN` | VLAN tag of that network, 1-4094. For a recipe with `PROOF`, the network between the nodes must carry it to both, so that a VM on `PVE_REPLICA_NODE` gets an address and `PVE_HOST` reaches it. `PVE_REPLICA_NODE` itself needs no address on it. |
 | AWS | `AWS_BUILD_REGION` | Region. Every call names it; a profile default never decides. |
 | AWS | `AWS_BUILD_SUBNET_ID` | A public subnet in the build VPC, not the lab VPC. |
 | AWS | `AWS_BUILD_SG_ID` | Security group that admits SSH from the build host only. |
@@ -707,8 +707,8 @@ it shuts the VM down, renames it to the image name, turns the build VM itself
 into the template, and copies that to `PVE_REPLICA_NODE` with
 `scripts/sync_template.sh`. With `PROOF` in the recipe the rename comes last:
 a clone of the template is started and tested on `PVE_NODE`, then a clone of
-the copy on `PVE_REPLICA_NODE`, reached through `root@PVE_REPLICA_HOST` and
-stored on `PVE_REPLICA_STORAGE`, and only then do both get the image's name.
+the copy on `PVE_REPLICA_NODE`, stored on `PVE_REPLICA_STORAGE`, and only then
+do both get the image's name. SSH to both goes through `root@PVE_HOST`.
 
 **Disk size.** The backend does not resize, so every Proxmox image has the
 base template's disk size. `DISK_GB` must equal it: before cloning, the build

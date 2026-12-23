@@ -1327,9 +1327,10 @@ def test_replica_proof_runs_on_the_replica_node(tmp_path):
     assert touched == [("pve2", "set"), ("pve2", "start"), ("pve2", "guest"), ("pve2", "guest"), ("pve2", "guest"),
                        ("pve2", "stop"), ("pve2", "destroy")]
     assert [n for n, w in after if w[0] == "flock" and "/run/lock/image-build-8001.lock" in w] == ["pve2"] * 3
-    # Its SSH goes through the node it is on.
-    jumps = [re.search(r"-J (\S+) ", c).group(1) for c in _ssh_calls(tmp_path) if " builder@" in c]
-    assert jumps[-1] == "root@pve2-host.invalid" and jumps[0] == "root@pve-host.invalid"
+    # SSH to every VM, on either node, goes through the build node: the other
+    # one needs no address in the build network.
+    jumps = {re.search(r"-J (\S+) ", c).group(1) for c in _ssh_calls(tmp_path) if " builder@" in c}
+    assert jumps == {"root@pve-host.invalid"}
     assert set(_state(tmp_path)) == {*_cluster(), "8000", "8500"}
 
 

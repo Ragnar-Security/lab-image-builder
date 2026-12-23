@@ -475,7 +475,9 @@ qm start \$v" >&2
   query "" _pve_wait_agent "$vmid" >/dev/null
 }
 
-# How the core reaches this run's VM, once the guest has its key.
+# How the core reaches this run's VM, once the guest has its key. The jump host
+# is the build node even for a VM on the replica node: it reaches the build
+# network already, and the replica node need not have an address there.
 _pve_set_ssh() {
   if [ "$OS_FAMILY" = windows ]; then
     BUILD_SSH_USER=Administrator
@@ -483,7 +485,7 @@ _pve_set_ssh() {
     BUILD_SSH_USER=builder
   fi
   capture BUILD_SSH_HOST query build-vm-ip _pve_guest_ip "$BUILD_VM_ID"
-  BUILD_SSH_JUMP="root@$(_pve_here HOST)"
+  BUILD_SSH_JUMP="root@$PVE_HOST"
 }
 
 # Copy template $1 to the replica node as VMID $2.

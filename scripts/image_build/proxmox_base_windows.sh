@@ -466,9 +466,7 @@ fi
 run qm set "$VMID" --delete ide0,ide2,ide3
 run qm set "$VMID" --memory "$TEMPLATE_MEMORY" --cores "$TEMPLATE_CORES" --boot order=scsi0
 if [ "$APPLY" -eq 1 ]; then
-    if pve qm config "$VMID" | grep -E '^(ide[0-9]|sata[0-9]|unused[0-9]*):'; then
-        die "VM $VMID still has a CD drive or an unused volume (above)"
-    fi
+    require_config_without '^(ide[0-9]|sata[0-9]|unused[0-9]*):' "a CD drive or an unused volume"
 fi
 run qm template "$VMID"
 # A template is finished: from here a failure is reported, never destroyed.

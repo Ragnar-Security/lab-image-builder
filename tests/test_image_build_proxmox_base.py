@@ -608,6 +608,16 @@ def test_failure_midway_destroys_vm_and_removes_snippet(tmp_path):
     _assert_cleaned_up(tmp_path, result)
 
 
+def test_unreadable_final_config_makes_no_template(tmp_path):
+    # The read that looks for a leftover cloud-init drive fails: that is not
+    # the answer "none", so the VM never becomes a template.
+    result = _run(tmp_path, "--apply", FAKE_QM_CONFIG_FAIL_ONCE="1")
+    _assert_cleaned_up(tmp_path, result)
+    assert result.stdout == ""
+    assert not any(c.startswith("qm template") for c in _cmds(tmp_path)), _cmds(tmp_path)
+    assert "cannot read the config of VM 8000" in result.stderr, result.stderr
+
+
 def race_two_runs(tmp_path: Path, args: list, env: dict, text: str, files: Path) -> tuple:
     """Two runs of one base and date, both past their checks before either
     writes its file (`text` is in the command that starts writing). The first

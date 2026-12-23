@@ -199,6 +199,18 @@ for x in sorted(json.load(sys.stdin), key=lambda x: x["vmid"]):
 ')"
 }
 
+# --- the last check before qm template --------------------------------------
+# Die unless VM $VMID's config can be read and has no line matching the
+# extended regex $1. $2 names what such a line means. A read that fails says
+# nothing about the VM, so it stops the run too.
+require_config_without() {
+    local config
+    config="$(pve qm config "$VMID")" || die "cannot read the config of VM $VMID to check it for $2"
+    if printf '%s\n' "$config" | grep -E "$1" >&2; then
+        die "VM $VMID still has $2 (above)"
+    fi
+}
+
 # --- cleanup ---------------------------------------------------------------
 # The node-side destroy of VM $VMID: one sh script, so the node itself checks
 # the marker immediately before `qm stop` and again before `qm destroy`, with

@@ -779,6 +779,8 @@ name carries the run's `<time>-<random>` too, so two runs for one release and
 date never write or delete the same file. A run stopped with `kill -9` leaves
 its snippet and its VM; delete both by hand.
 
+Before `qm template`, the run reads the VM's config back and stops if a
+cloud-init drive or an unused volume is left, or if the config cannot be read.
 
 **Rebuilding for a new point release.** Ubuntu publishes a new dated image
 for each point release and between them for security updates. To move a

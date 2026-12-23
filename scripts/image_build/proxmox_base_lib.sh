@@ -200,9 +200,7 @@ fi
 # The cloud-init drive goes: a clone that kept it would replay its config.
 run qm set "$VMID" --delete ide2,cicustom,ipconfig0
 if [ "$APPLY" -eq 1 ]; then
-    if pve qm config "$VMID" | grep -E 'cloudinit|cicustom|ipconfig|^unused'; then
-        die "VM $VMID still has a cloud-init drive or an unused volume (above)"
-    fi
+    require_config_without 'cloudinit|cicustom|ipconfig|^unused' "a cloud-init drive or an unused volume"
 fi
 run qm template "$VMID"
 # A template is finished: from here a failure is reported, never destroyed.

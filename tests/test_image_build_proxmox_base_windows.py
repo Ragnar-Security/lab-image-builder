@@ -153,6 +153,19 @@ def test_apply_builds_a_template_and_removes_its_answer_iso(tmp_path):
     assert _answer_isos(tmp_path) == []
 
 
+def test_unreadable_final_config_makes_no_template(tmp_path):
+    # The read that looks for leftover CD drives fails: that is not the
+    # answer "none", so the VM never becomes a template.
+    env = dict(_env(tmp_path), FAKE_QM_CONFIG_FAIL_ONCE="1")
+    result = subprocess.run(_apply_args(), env=env, capture_output=True, text=True, timeout=120,
+                            stdin=subprocess.DEVNULL)
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    assert "cannot read the config of VM 8000" in result.stderr, result.stderr
+    assert not any(c.startswith("qm template") for c in _changes(tmp_path)), _changes(tmp_path)
+    assert _state(tmp_path) == {} and _answer_isos(tmp_path) == []
+
+
 def test_two_runs_of_one_base_keep_their_own_answer_isos(tmp_path):
     second, left = race_two_runs(tmp_path, _apply_args(), _env(tmp_path), "mkdir -m 700 ", tmp_path / "isos")
     assert second.returncode != 0 and "already exists" in second.stderr, second.stderr

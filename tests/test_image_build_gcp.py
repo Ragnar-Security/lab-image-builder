@@ -235,6 +235,7 @@ def test_gcp_create_labels_and_subnet(tmp_path):
                 "--image https://www.googleapis.com/compute/v1/projects/ubuntu-os-cloud/global/images/"
                 "ubuntu-2404-lts-amd64-v20260101",
                 "--no-service-account", "--no-scopes",
+                "--max-run-duration 90m", "--instance-termination-action DELETE",
                 "--metadata enable-oslogin=FALSE,block-project-ssh-keys=TRUE"):
         assert f" {arg}" in create, (arg, create)
     labels = dict(kv.split("=", 1) for kv in create.split(" --labels ")[1].split()[0].split(","))

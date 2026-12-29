@@ -184,6 +184,7 @@ backend_start() {
         --machine-type "$GCP_MACHINE_TYPE" --subnet "$GCP_BUILD_SUBNET" --image "$base"
         --boot-disk-size "${GCP_DISK_GB:-$DISK_GB}GB" --boot-disk-auto-delete
         --no-service-account --no-scopes
+        --max-run-duration 90m --instance-termination-action DELETE
         --labels "image-build=$RUN_ID,image-build-expires=$BUILD_EXPIRES_UTC")
   # The core's per-run temp dir (removed on exit) holds the metadata files.
   meta="$(dirname "$pubkey")"

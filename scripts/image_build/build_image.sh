@@ -1856,6 +1856,10 @@ backend_start "$RUN_ID" "$BASE_ID" "$TMP_DIR/key.pub"
 ssh_setup
 log "build VM ${BUILD_VM_ID:-?} at $SSH_TARGET${BUILD_SSH_JUMP:+ via $BUILD_SSH_JUMP}"
 wait_ssh "$SSH_WAIT_SECONDS"
+if declare -F backend_verify_build_expiry >/dev/null; then
+  step "check automatic expiry"
+  backend_verify_build_expiry
+fi
 KEEPABLE=1
 
 step "upload payload"

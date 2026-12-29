@@ -1381,9 +1381,16 @@ AMI's own setting. The
 builder never looks for volumes to delete. The key goes in as
 user data: on Linux, cloud-init creates `builder` with passwordless sudo and the
 key; on Windows, EC2Launch runs a script that installs OpenSSH Server, writes
-`administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. The image
-is made with `create-image`, which reboots the instance, and is waited on
-until it is `available`.
+`administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. A Linux
+build also gets a persistent in-guest expiry timer: it stores this instance's
+ID and a 75-minute deadline, checks every minute across reboots, and shuts
+down the build VM at expiry (`instance-initiated-shutdown-behavior=terminate`).
+Before setup the builder refuses to continue unless the timer is armed. A
+clone with a different instance ID disables and removes the timer on first
+boot; it is never a student runtime limit. Windows builds do not have that
+in-guest timer and still rely on the builder's bounded cleanup and `--reap`.
+The image is made with `create-image`, which reboots the instance, and is
+waited on until it is `available`.
 
 The instance and its volumes carry the two build tags. The AMI and its
 snapshots carry `image-build-recipe` and `image-build-commit`.
@@ -1396,6 +1403,9 @@ The build runs one instance, named after the run ID, from the newest
 non-deprecated image in the `BASE_GCP` family. It has an external IP, no
 service account and no scopes. On Linux the key goes in as `ssh-keys` metadata
 for `builder`, with OS Login and project-wide keys turned off for the instance.
+Every GCP build VM has a 90-minute maximum runtime and `DELETE` termination
+action, independent of the expiry label used by `--reap`; a build still
+running at that deadline cannot save its image.
 On Windows a startup script installs OpenSSH Server, writes the key, enables
 the built-in `Administrator` with a random password generated in the guest,
 starts `sshd` and opens `tcp/22`. The instance is stopped, then the image is

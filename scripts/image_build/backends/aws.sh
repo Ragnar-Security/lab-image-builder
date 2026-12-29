@@ -66,6 +66,13 @@ _aws_user_data() {
       printf '    ssh_authorized_keys:\n'
       printf '      - "%s"\n' "$pubkey"
       printf 'ssh_pwauth: false\n'
+      printf 'write_files:\n'
+      printf '  - path: /usr/local/sbin/image-build-expiry\n'
+      printf "    permissions: '0755'\n"
+      printf '    content: |\n'
+      sed 's/^/      /' "$SCRIPT_DIR/guest/aws-build-expiry.sh"
+      printf 'runcmd:\n'
+      printf '  - [/usr/local/sbin/image-build-expiry, arm]\n'
     } > "$out"
   else
     {
@@ -290,6 +297,7 @@ backend_start() {
     --block-device-mappings "[$mappings]" \
     --tag-specifications "$specs" \
     --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+    --instance-initiated-shutdown-behavior terminate \
     --user-data "file://$user_data" \
     --client-token "$RUN_ID" \
     --query 'Instances[0].InstanceId' --output text)"
@@ -313,6 +321,25 @@ backend_start() {
     BUILD_SSH_USER=builder
   fi
   BUILD_SSH_JUMP=""
+}
+
+# Cloud-init must arm a persistent guest timer before setup changes the image.
+# An unarmed build is destroyed rather than saved or kept on failure.
+backend_verify_build_expiry() {
+  local deadline=$((SECONDS + 90))
+  if [ "$OS_FAMILY" != linux ]; then
+    return 0
+  fi
+  if [ "$SSH_WAIT_SECONDS" -lt 90 ]; then
+    deadline=$((SECONDS + SSH_WAIT_SECONDS))
+  fi
+  while ! rssh "sudo /usr/local/sbin/image-build-expiry check" >/dev/null 2>&1; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      die "aws: image expiry timer was not armed within the deadline; refusing the build"
+    fi
+    run_bg sleep "$SSH_POLL_SECONDS"
+  done
+  log "aws: persistent image expiry timer is armed"
 }
 
 # create-image reboots the instance (the default) so the file systems are

@@ -2,7 +2,9 @@
 #
 # The build VM is a Compute Engine instance named after the run ID, in the
 # build subnet with an ephemeral external IP and no service account. Its image
-# is made from its boot disk (same name) after the instance is stopped.
+# is made from its boot disk (same name) after the instance is stopped. Compute
+# Engine deletes an instance that has run for MAX_RUN_MINUTES, disk included. A
+# stop ends that limit: a stopped one stays until the build or a reap deletes it.
 #
 # Config: GCP_BUILD_PROJECT, GCP_BUILD_ZONE, GCP_BUILD_SUBNET.
 # Recipe: BASE_GCP=<image project>/<image family>, GCP_MACHINE_TYPE,
@@ -25,6 +27,9 @@
 
 # The config keys this backend reads (the core imports only these).
 BACKEND_CONFIG_PREFIX=GCP_
+# A save is two operations, the stop and the image. gcloud waits for one for at
+# most 30 minutes.
+BACKEND_SAVE_MINUTES=60
 
 _GCP_RUN_ID_RE='^ib-[0-9]{12}-[0-9a-f]{4}([0-9a-f]{12})?$'
 _GCP_NAME_RE='^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$'
@@ -184,6 +189,7 @@ backend_start() {
         --machine-type "$GCP_MACHINE_TYPE" --subnet "$GCP_BUILD_SUBNET" --image "$base"
         --boot-disk-size "${GCP_DISK_GB:-$DISK_GB}GB" --boot-disk-auto-delete
         --no-service-account --no-scopes
+        --max-run-duration "${MAX_RUN_MINUTES}m" --instance-termination-action DELETE
         --labels "image-build=$RUN_ID,image-build-expires=$BUILD_EXPIRES_UTC")
   # The core's per-run temp dir (removed on exit) holds the metadata files.
   meta="$(dirname "$pubkey")"
@@ -202,6 +208,7 @@ backend_start() {
   BUILD_VM_ID="$run_id"
   # gcloud prints a table on stdout, which carries only templates.yaml lines.
   mutate gcloud "${args[@]}" >&2
+  log "gcp: the build VM ends by itself at the latest $MAX_RUN_MINUTES minutes after its start (IMAGE_BUILD_MAX_RUN_MINUTES)"
   capture host query "nat-ip-of-$run_id" gcloud compute instances describe "$run_id" \
     --project "$GCP_BUILD_PROJECT" --zone "$GCP_BUILD_ZONE" \
     --format 'value(networkInterfaces[0].accessConfigs[0].natIP)'

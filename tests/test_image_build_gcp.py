@@ -30,8 +30,9 @@ UNEXPIRED = "209901010000"
 
 # A fake gcloud with just the commands the backend uses. Every call is logged
 # to $CALL_LOG; files passed with --metadata-from-file are copied to
-# $CALL_LOG.metadata (the builder deletes its temp dir on exit). Instances live
-# in $GCP_STATE (JSON). Anything unrecognised fails loudly.
+# $CALL_LOG.metadata (the builder deletes its temp dir on exit). Instances and
+# their boot disks live in $GCP_STATE (JSON); a deleted instance takes its disk
+# along only if it was created that way. Anything unrecognised fails loudly.
 FAKE_GCLOUD = r'''#!/usr/bin/env python3
 import json, os, sys
 
@@ -43,6 +44,7 @@ state = {"instances": {}, "images": {}}
 if os.path.exists(state_path):
     with open(state_path) as f:
         state = json.load(f)
+disks = state.setdefault("disks", {})
 
 
 def opt(name):
@@ -129,6 +131,7 @@ elif cmd == ("compute", "instances", "create"):
     if os.environ.get("FAKE_GCP_CREATE_LABEL"):
         labels["image-build"] = os.environ["FAKE_GCP_CREATE_LABEL"]
     insts[name] = {"zone": opt("--zone"), "labels": labels, "status": "RUNNING"}
+    disks[name] = {"auto_delete": "--boot-disk-auto-delete" in args}
     save()
     if fail_on == "create":
         fail("ERROR: (gcloud.compute.instances.create) operation timed out")
@@ -163,6 +166,8 @@ elif cmd == ("compute", "instances", "delete"):
     if name not in insts or insts[name]["zone"] != opt("--zone") or "--quiet" not in args:
         fail("fake gcloud: delete of unknown instance " + str(name))
     del insts[name]
+    if disks.get(name, {}).get("auto_delete"):
+        del disks[name]
     save()
 elif cmd == ("compute", "images", "create"):
     src = insts.get(opt("--source-disk"))
@@ -235,6 +240,7 @@ def test_gcp_create_labels_and_subnet(tmp_path):
                 "--image https://www.googleapis.com/compute/v1/projects/ubuntu-os-cloud/global/images/"
                 "ubuntu-2404-lts-amd64-v20260101",
                 "--no-service-account", "--no-scopes",
+                "--max-run-duration 315m", "--instance-termination-action DELETE",
                 "--metadata enable-oslogin=FALSE,block-project-ssh-keys=TRUE"):
         assert f" {arg}" in create, (arg, create)
     labels = dict(kv.split("=", 1) for kv in create.split(" --labels ")[1].split()[0].split(","))

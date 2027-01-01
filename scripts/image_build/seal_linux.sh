@@ -4,8 +4,10 @@
 # Usage: seal_linux.sh <yes|no> [lab-values]      (keep_ssh, then LAB_VALUES=yes)
 #
 # Removes the uploaded payload, empties the build key, and strips the identity
-# the image would otherwise share with the build VM. Fails (exit 1) if any
-# payload file is still present, so the build stops before the image is saved.
+# the image would otherwise share with the build VM. Also removes the timer that
+# ends an AWS build VM (guest/aws-max-run.sh). Fails (exit 1) if any payload file
+# or any part of that timer is still present, so the build stops before the image
+# is saved.
 # Always removes a per-deployment values file and fails if one survives; with
 # lab-values it also fails unless the values receiver is installed as
 # guest/lab-values requires.
@@ -209,7 +211,25 @@ if [ "$lab_values" = lab-values ]; then
   fi
 fi
 
-# 9. Self-check: the payload must be gone.
+# 9. The timer that ends an AWS build VM, which no VM made from the image may
+#    have. Late, so that it covers the seal. From here until the VM has restarted
+#    for the save, only the builder or a reap deletes the VM.
+max_run=image-build-max-run
+if [ -e "$R/etc/systemd/system/$max_run.timer" ]; then
+  systemctl disable --now "$max_run.timer"
+fi
+max_run_paths=("$R/etc/systemd/system/$max_run.timer" "$R/etc/systemd/system/$max_run.service"
+               "$R/etc/systemd/system/timers.target.wants/$max_run.timer"
+               "$R/usr/local/sbin/$max_run" "$R/var/lib/$max_run" "$R/run/$max_run")
+rm -f -- "${max_run_paths[@]}"
+
+# 10. Self-check: the payload and that timer must be gone.
+for f in "${max_run_paths[@]}"; do
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    echo "seal_linux.sh: $f still exists after removal; the build VM's shutdown timer must not be in the image" >&2
+    exit 1
+  fi
+done
 if [ -e "$R/tmp/image-build" ]; then
   echo "seal_linux.sh: /tmp/image-build still exists after removal" >&2
   exit 1

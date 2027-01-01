@@ -111,6 +111,11 @@
 #               PAYLOAD_DIR is relative to the recipe; SETUP and VERIFY are
 #               relative to PAYLOAD_DIR.
 #   IMAGE_BUILD_TTL_MINUTES   expiry tagged on build resources (default 240).
+#   IMAGE_BUILD_MAX_RUN_MINUTES  how long a build VM on AWS (Linux) or GCP may run
+#                             before it ends by itself, even if the builder is
+#                             gone. At least IMAGE_BUILD_TTL_MINUTES plus the
+#                             longest wait for the save, 60 minutes; the default
+#                             adds the time a destroy may take (315 in all).
 #   IMAGE_BUILD_SSH_WAIT_SECONDS  how long to wait for SSH after start and
 #                             after each setup pass or reboot, and how long
 #                             the upload may retry exit 255 (default 900).
@@ -161,6 +166,12 @@
 #   BACKEND_RECIPE_KEYS         space-separated recipe keys (from
 #                               RECIPE_OPTIONAL) this backend requires; a
 #                               build whose recipe lacks one stops with exit 2.
+#   BACKEND_SAVE_MINUTES        how long backend_save waits at most. Set only by a
+#                               backend whose build VM ends by itself after
+#                               MAX_RUN_MINUTES, which the core then sets.
+#   backend_check_max_run       called once SSH answers, before anything is
+#                               uploaded: stops the build if the VM would not end
+#                               by itself and the backend expects it to.
 #   backend_check_recipe <base_id>
 #                               looks for what would fail this build once its VM
 #                               runs or its image is saved. Read-only, through
@@ -476,7 +487,7 @@ load_backend() {
     fi
     config_error "unknown backend '$name' (available in $dir: ${available:-none})"
   fi
-  unset BACKEND_CONFIG_PREFIX BACKEND_RECIPE_KEYS
+  unset BACKEND_CONFIG_PREFIX BACKEND_RECIPE_KEYS BACKEND_SAVE_MINUTES
   # shellcheck source=/dev/null
   source "$dir/$name.sh"
   for fn in "${BACKEND_FUNCTIONS[@]}"; do
@@ -1818,6 +1829,17 @@ for key in ${BACKEND_RECIPE_KEYS:-}; do
   [ -n "${!key:-}" ] || config_error "recipe $RECIPE_ARG does not set $key (required by backend $BACKEND)"
 done
 
+# The VM must not end while its build may still be at work, or while its image is
+# being saved.
+if [ -n "${BACKEND_SAVE_MINUTES:-}" ]; then
+  least=$((TTL_MINUTES + BACKEND_SAVE_MINUTES))
+  MAX_RUN_MINUTES="${IMAGE_BUILD_MAX_RUN_MINUTES:-$((least + (DESTROY_TIMEOUT_SECONDS + 59) / 60))}"
+  is_posint "$MAX_RUN_MINUTES" \
+    || config_error "IMAGE_BUILD_MAX_RUN_MINUTES must be a positive integer (got '$MAX_RUN_MINUTES')"
+  [ "$MAX_RUN_MINUTES" -ge "$least" ] \
+    || config_error "IMAGE_BUILD_MAX_RUN_MINUTES=$MAX_RUN_MINUTES is too short: the build VM could end before its image is saved. Set it to at least $least (IMAGE_BUILD_TTL_MINUTES, $TTL_MINUTES, plus up to $BACKEND_SAVE_MINUTES for the save), or leave it unset"
+fi
+
 # --- build -----------------------------------------------------------------------
 
 [ -n "$TMP_DIR" ] || make_tmp_dir
@@ -1856,6 +1878,10 @@ backend_start "$RUN_ID" "$BASE_ID" "$TMP_DIR/key.pub"
 ssh_setup
 log "build VM ${BUILD_VM_ID:-?} at $SSH_TARGET${BUILD_SSH_JUMP:+ via $BUILD_SSH_JUMP}"
 wait_ssh "$SSH_WAIT_SECONDS"
+if declare -F backend_check_max_run >/dev/null; then
+  step "check automatic shutdown"
+  backend_check_max_run
+fi
 KEEPABLE=1
 
 step "upload payload"

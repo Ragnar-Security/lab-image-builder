@@ -20,6 +20,11 @@
 # those extra volumes with the base AMI's own setting, not the build's. The
 # image and its snapshots carry image-build-recipe and image-build-commit
 # instead: the product never expires.
+#
+# A Linux build VM ends by itself MAX_RUN_MINUTES after its launch: a timer in it
+# (guest/aws-max-run.sh) shuts it down, and it is launched so that a shutdown
+# terminates it. The seal removes the timer, so that no image has it. A Windows
+# build VM has no such timer.
 
 # The config keys this backend reads (the core imports only these).
 BACKEND_CONFIG_PREFIX=AWS_
@@ -27,6 +32,7 @@ BACKEND_CONFIG_PREFIX=AWS_
 # One `aws ec2 wait image-available` gives up after 10 minutes (40 x 15 s);
 # a Windows AMI can take longer, so it is re-run while the AMI is pending.
 _AWS_IMAGE_WAIT_ROUNDS=6
+BACKEND_SAVE_MINUTES=$((_AWS_IMAGE_WAIT_ROUNDS * 10))
 
 # JSON for --tag-specifications: each resource type in $1 (space-separated)
 # gets the key/value pairs that follow. Values are held to AWS's tag alphabet,
@@ -49,12 +55,13 @@ _aws_tag_specs() {
 }
 
 # Write the first-boot user data that admits the build key.
-#   Linux: cloud-config creates `builder` with the key and passwordless sudo.
+#   Linux: cloud-config creates `builder` with the key and passwordless sudo, and
+#   arms the timer that ends the VM at $3 (Unix time).
 #   Windows: EC2Launch v2 runs the <powershell> block as SYSTEM: it installs
 #   OpenSSH Server, writes administrators_authorized_keys (readable only by
 #   Administrators and SYSTEM, as sshd requires), starts sshd and opens tcp/22.
 _aws_user_data() {
-  local pubkey="$1" out="$2"
+  local pubkey="$1" out="$2" deadline="$3"
   if [ "$OS_FAMILY" = linux ]; then
     {
       printf '#cloud-config\n'
@@ -67,12 +74,12 @@ _aws_user_data() {
       printf '      - "%s"\n' "$pubkey"
       printf 'ssh_pwauth: false\n'
       printf 'write_files:\n'
-      printf '  - path: /usr/local/sbin/image-build-expiry\n'
+      printf '  - path: /usr/local/sbin/image-build-max-run\n'
       printf "    permissions: '0755'\n"
       printf '    content: |\n'
-      sed 's/^/      /' "$SCRIPT_DIR/guest/aws-build-expiry.sh"
+      sed 's/^/      /' "$SCRIPT_DIR/guest/aws-max-run.sh"
       printf 'runcmd:\n'
-      printf '  - [/usr/local/sbin/image-build-expiry, arm]\n'
+      printf '  - [/usr/local/sbin/image-build-max-run, arm, "%s"]\n' "$deadline"
     } > "$out"
   else
     {
@@ -231,6 +238,9 @@ _AWS_IMAGE_MAPPINGS=""
 
 backend_check_recipe() {
   local bad=0 rc group
+  if [ "$OS_FAMILY" = windows ]; then
+    log "NOTE: AWS does not end a Windows build VM by itself. If this builder is killed, the VM runs and costs money until '$PROG --reap aws' deletes it, which it does once the VM has expired ($TTL_MINUTES minutes after the start of the build)."
+  fi
   if [[ "$AWS_INSTANCE_TYPE" =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]]; then
     rc=0
     _aws_check_zone || rc=$?
@@ -282,7 +292,7 @@ backend_start() {
 
   specs="$(_aws_tag_specs "instance volume" image-build "$RUN_ID" image-build-expires "$BUILD_EXPIRES_UTC")"
   user_data="$(dirname "$pubkey_file")/aws-user-data"
-  _aws_user_data "$pubkey" "$user_data"
+  _aws_user_data "$pubkey" "$user_data" "$(($(date -u +%s) + MAX_RUN_MINUTES * 60))"
 
   # --subnet-id, --security-group-ids and --associate-public-ip-address are
   # the CLI's documented single-instance form: it folds all three into the
@@ -323,9 +333,9 @@ backend_start() {
   BUILD_SSH_JUMP=""
 }
 
-# Cloud-init must arm a persistent guest timer before setup changes the image.
-# An unarmed build is destroyed rather than saved or kept on failure.
-backend_verify_build_expiry() {
+# cloud-init arms the timer that ends the VM late in its first boot, so SSH can
+# answer before that.
+backend_check_max_run() {
   local deadline=$((SECONDS + 90))
   if [ "$OS_FAMILY" != linux ]; then
     return 0
@@ -333,13 +343,13 @@ backend_verify_build_expiry() {
   if [ "$SSH_WAIT_SECONDS" -lt 90 ]; then
     deadline=$((SECONDS + SSH_WAIT_SECONDS))
   fi
-  while ! rssh "sudo /usr/local/sbin/image-build-expiry check" >/dev/null 2>&1; do
+  while ! rssh "sudo /usr/local/sbin/image-build-max-run check" >/dev/null 2>&1; do
     if [ "$SECONDS" -ge "$deadline" ]; then
-      die "aws: image expiry timer was not armed within the deadline; refusing the build"
+      die "aws: the build VM's automatic shutdown is not armed, so nothing would end the VM if this builder were killed; the build stops here"
     fi
     run_bg sleep "$SSH_POLL_SECONDS"
   done
-  log "aws: persistent image expiry timer is armed"
+  log "aws: the build VM ends by itself at the latest $MAX_RUN_MINUTES minutes after its start (IMAGE_BUILD_MAX_RUN_MINUTES)"
 }
 
 # create-image reboots the instance (the default) so the file systems are

@@ -489,7 +489,7 @@ def test_aws_linux_user_data_creates_builder(tmp_path):
     assert "- name: builder" in user_data
     assert 'sudo: "ALL=(ALL) NOPASSWD:ALL"' in user_data
     assert f'- "{PUBKEY}"' in user_data
-    assert "runcmd:\n  - [/usr/local/sbin/image-build-expiry, arm]" in user_data
+    assert re.search(r'runcmd:\n  - \[/usr/local/sbin/image-build-max-run, arm, "\d+"\]\n', user_data), user_data
     assert "OnBootSec=1min" in user_data
     assert "OnUnitActiveSec=1min" in user_data
     assert KEY_MATERIAL not in user_data
@@ -588,13 +588,13 @@ def test_aws_destroy_rechecks_tag(tmp_path):
     assert "terminate-instances" not in _ops(tmp_path / "untagged")
 
 
-def test_aws_refuses_image_when_expiry_timer_is_not_armed(tmp_path):
+def test_aws_refuses_a_build_whose_shutdown_timer_is_not_armed(tmp_path):
     env, recipe = _aws_env(tmp_path)
-    env["FAKE_SSH_FAIL_ON"] = "image-build-expiry check"
+    env["FAKE_SSH_FAIL_ON"] = "image-build-max-run check"
     env["IMAGE_BUILD_SSH_WAIT_SECONDS"] = "2"
     result = _build(env, recipe, "aws")
     assert result.returncode == 1
-    assert "image expiry timer" in result.stderr
+    assert "automatic shutdown is not armed" in result.stderr, result.stderr
     ops = _ops(tmp_path)
     assert "create-image" not in ops
     assert ops[-3:] == ["describe-instances", "terminate-instances", "wait instance-terminated"]

@@ -195,8 +195,10 @@ you are `Administrator`.
   key opens that one VM and nothing else.
 - The VM keeps the tags and the expiry it was started with, so it lives for
   `IMAGE_BUILD_TTL_MINUTES` from its start, not from the failure. On a cloud it
-  costs money until then, and `--reap` has to be run: nothing runs it by itself.
-  To be rid of the VM sooner, delete it on the platform.
+  costs money until it is deleted, and `--reap` has to be run: nothing runs it by
+  itself. On AWS (Linux) and GCP the VM also ends by itself, with all that is on
+  it, `IMAGE_BUILD_MAX_RUN_MINUTES` after its start: see "How long a build VM can
+  live". To be rid of the VM sooner, delete it on the platform.
 - A kept VM still holds the files the build took with `--inputs`, and those it
   would have handed over.
 - In every other case the VM is destroyed as without the option: after a signal
@@ -213,7 +215,7 @@ reaped). Everything else, including every `DRY-RUN:` line, goes to stderr.
 |---|---|
 | 0 | Success |
 | 1 | A build or reap failed while running. This includes errors a backend raises after the config passed: a malformed `BASE_AWS`, `BASE_GCP` or `BASE_AZURE`, no image matching the base, a base of the other OS family (Azure), a problem that the checks before the build found (see "Check a recipe before you build it"), a bad public key, a VMID outside the Proxmox block, a failed setup, verify or seal, an output that is missing or cannot be read, outputs that could not be written to the `--outputs` directory (the image is good and logged then), no SSH (or no new boot after a reboot) within `IMAGE_BUILD_SSH_WAIT_SECONDS`, a destroy that was refused, a failed proof. Once the build has begun (base resolution onwards), every failure is 1, even one where a backend or a tool it ran exited 2. |
-| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an `IMAGE_BUILD_LOG_DIR` that is no writable directory, an invalid image name, a config that sets a recipe key, an `--inputs` or `--outputs` directory that is refused (see "Pass files between builds"), or a config the backend's `backend_check_config` rejects. |
+| 2 | The core rejected the input before any VM started: bad usage or option, no `pgrep` (except in a dry run), unknown backend, unreadable recipe, a missing or invalid recipe key (`OS_FAMILY`, `KEEP_SSH`, `PROOF`, the integer keys including a set `*_DISK_GB` override, `PAYLOAD_DIR`, `SETUP`/`VERIFY`/`PROOF_SCRIPT`), `PROOF` on a backend that cannot prove an image, a missing `BASE_<BACKEND>` key, a recipe key the backend requires (`AZURE_VM_SIZE` on Azure), a recipe outside a git repo, a dirty repo, an invalid `IMAGE_BUILD_TTL_MINUTES`, `IMAGE_BUILD_SSH_WAIT_SECONDS`, `IMAGE_BUILD_CHILD_STOP_SECONDS` or `IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`, an `IMAGE_BUILD_MAX_RUN_MINUTES` that is invalid or too short (AWS and GCP), an `IMAGE_BUILD_LOG_DIR` that is no writable directory, an invalid image name, a config that sets a recipe key, an `--inputs` or `--outputs` directory that is refused (see "Pass files between builds"), or a config the backend's `backend_check_config` rejects. |
 | 129, 130, 143 | Hung up (HUP), interrupted (INT) or terminated (TERM); the trap still ran |
 
 ### Image names and the build log
@@ -319,7 +321,9 @@ backend needs the AWS CLI v2 on `PATH`, the GCP backend `gcloud`, and the
 Azure backend `az`, logged in (none is checked in a dry run).
 
 `IMAGE_BUILD_TTL_MINUTES` (environment, default 240) sets how long a build's
-resources live before `--reap` may remove them.
+resources live before `--reap` may remove them, and
+`IMAGE_BUILD_MAX_RUN_MINUTES` (environment, default 315) after how long a build
+VM on AWS (Linux) or GCP ends by itself: see "How long a build VM can live".
 `IMAGE_BUILD_SSH_WAIT_SECONDS` (environment, default 900) bounds each wait for
 the build VM: for SSH after it starts and after each setup pass, for a new
 boot after a reboot, and for the payload upload's retries.
@@ -791,13 +795,16 @@ functions. The full text is in the header of `build_image.sh`.
 | `backend_destroy_id <id>` | Re-check the tag through `query`, then destroy through `mutate`. |
 | `backend_templates_yaml <image_id>` | Print the `templates.yaml` lines. |
 
-Three optional parts. Azure has the first two, the other backends the third:
+Five optional parts. Azure has the first two, the other backends the third, AWS
+and GCP the fourth, AWS the fifth:
 
 | Optional | Job |
 |---|---|
 | `BACKEND_RECIPE_KEYS` | Space-separated recipe keys (each one of the core's optional keys) this backend requires. A build whose recipe lacks one stops with exit 2. Azure sets `AZURE_VM_SIZE`. |
 | `backend_reboot` | Reboot the build VM when a setup pass exits 100, instead of the core's in-guest reboot command. The core then waits for a new boot ID over SSH as always. |
 | `backend_check_recipe <base_id>` | Look for what would fail this build later. Read-only, through `query`. Print every problem and return non-zero if there is one; for a read that got no answer, warn and go on. `check_read` does both for a read whose error says whether the thing exists, `check_warning` prints the warning. |
+| `BACKEND_SAVE_MINUTES` | How long `backend_save` waits at most. Set only by a backend whose build VM ends by itself after `MAX_RUN_MINUTES`, which the core then sets. |
+| `backend_check_max_run` | Called once SSH answers, before anything is uploaded. Stops the build if the VM should end by itself and would not. |
 
 Four more make a proof possible. A backend without the first three refuses a
 recipe that sets `PROOF`:
@@ -968,7 +975,7 @@ when `qm config` says exactly that its config file does not exist,
 `/etc/pve/nodes` is readable, and no node holds the VMID. Any other failure
 to read the config (the cluster filesystem down, say) fails the destroy.
 
-**A build past its expiry.** Nothing stops a build that outlives
+**A build past its expiry.** On Proxmox, nothing stops a build that outlives
 `IMAGE_BUILD_TTL_MINUTES`; if no `--reap` ran meanwhile, it saves its image as
 usual. If a reap destroyed its VM, another build may have been given the same
 VMID, so the build checks the run's tag on the node, in the same remote command,
@@ -1381,16 +1388,28 @@ AMI's own setting. The
 builder never looks for volumes to delete. The key goes in as
 user data: on Linux, cloud-init creates `builder` with passwordless sudo and the
 key; on Windows, EC2Launch runs a script that installs OpenSSH Server, writes
-`administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. A Linux
-build also gets a persistent in-guest expiry timer: it stores this instance's
-ID and a 75-minute deadline, checks every minute across reboots, and shuts
-down the build VM at expiry (`instance-initiated-shutdown-behavior=terminate`).
-Before setup the builder refuses to continue unless the timer is armed. A
-clone with a different instance ID disables and removes the timer on first
-boot; it is never a student runtime limit. Windows builds do not have that
-in-guest timer and still rely on the builder's bounded cleanup and `--reap`.
-The image is made with `create-image`, which reboots the instance, and is
-waited on until it is `available`.
+`administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. The image is
+made with `create-image`, which reboots the instance, and is waited on until it
+is `available`.
+
+**A Linux build VM ends by itself** `IMAGE_BUILD_MAX_RUN_MINUTES` after its start
+(see "How long a build VM can live"). A timer in the VM, `image-build-max-run`,
+checks every minute and shuts the VM down at its deadline; the instance is
+launched so that a shutdown terminates it. Nothing is uploaded before the timer
+is armed: otherwise the build stops. The deadline is part of the launch data, so
+a reboot does not move it. Neither does a step of the VM's clock: once in every
+boot the timer asks the metadata service for the time, and then counts the uptime.
+A setup that blocks the metadata service and then reboots leaves the timer without
+effect from that reboot on.
+
+The seal removes the timer, and fails if any of it is left, so no image has it. The
+reboot of `create-image` runs the launch data again, which arms the timer in the
+build VM, not in the image, with the same deadline. In a VM made from an image
+that was made by hand, of a build VM that was kept, the timer does nothing: it
+belongs to the instance it was armed on.
+
+**A Windows build VM has no such timer.** The build and `--check` say so. If its
+builder is killed, it runs until `--reap aws`.
 
 The instance and its volumes carry the two build tags. The AMI and its
 snapshots carry `image-build-recipe` and `image-build-commit`.
@@ -1403,9 +1422,9 @@ The build runs one instance, named after the run ID, from the newest
 non-deprecated image in the `BASE_GCP` family. It has an external IP, no
 service account and no scopes. On Linux the key goes in as `ssh-keys` metadata
 for `builder`, with OS Login and project-wide keys turned off for the instance.
-Every GCP build VM has a 90-minute maximum runtime and `DELETE` termination
-action, independent of the expiry label used by `--reap`; a build still
-running at that deadline cannot save its image.
+Every build VM, Linux or Windows, has a maximum run duration of
+`IMAGE_BUILD_MAX_RUN_MINUTES` with the termination action `DELETE`: Compute Engine
+deletes it then, with its boot disk (see "How long a build VM can live").
 On Windows a startup script installs OpenSSH Server, writes the key, enables
 the built-in `Administrator` with a random password generated in the guest,
 starts `sshd` and opens `tcp/22`. The instance is stopped, then the image is
@@ -1659,6 +1678,41 @@ recipe and no `--allow-dirty`.
 
 A VM stays safe from `--reap` until its expiry (default 4 hours after the
 build started), so do not reap a build you are still running.
+
+### How long a build VM can live
+
+A build destroys its VM on every exit. Two limits, both counted from the start,
+are there for a VM whose builder could not, or that was kept with
+`--keep-on-failure`:
+
+| Setting | Default | After that |
+|---|---|---|
+| `IMAGE_BUILD_TTL_MINUTES` | 240 | The VM has expired. `--reap` deletes it, but only when somebody runs it: nothing does that by itself. |
+| `IMAGE_BUILD_MAX_RUN_MINUTES` | 315 | The VM ends by itself and is deleted with its disks, whether or not there is a builder. Only on AWS (Linux) and GCP; elsewhere the setting has no effect. |
+
+`IMAGE_BUILD_TTL_MINUTES` is also the time a build has for everything before its
+save. The default of `IMAGE_BUILD_MAX_RUN_MINUTES` is that time, plus the 60
+minutes a save is waited for at most, plus the 15 minutes that the destroy of the
+VM may take (`IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`), so it grows with both
+settings. A build and `--check` refuse a value below the first two together
+(exit 2), because the VM could then end before its image is saved. A build that is
+still running at the limit loses its VM and fails: for one that takes longer than
+4 hours before the save, raise `IMAGE_BUILD_TTL_MINUTES`.
+
+**What only `--reap` cleans up.** In these cases a VM stays, and on a cloud costs
+money, until you run `--reap <backend>` after its expiry. Do that whenever a builder
+was killed or lost its machine:
+
+- **AWS, Linux:** the builder was killed before the timer was armed, and the VM's
+  first boot never got to arm it; or the builder was killed after the seal removed
+  the timer and before `create-image` restarted the VM.
+- **AWS, Windows:** the builder was killed at any time.
+- **GCP:** the builder was killed between the stop of the VM and its delete. A
+  stopped VM has no run limit any more, and its disk still costs money.
+- **Azure and Proxmox:** the builder was killed at any time.
+
+`--reap aws` goes by the instance's tags and needs no timer in it. `--reap gcp`
+lists stopped VMs too, and deletes the boot disk with the VM.
 
 ## Deleting an old image
 

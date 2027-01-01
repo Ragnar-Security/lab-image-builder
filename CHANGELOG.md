@@ -163,6 +163,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   incomplete, from another image or from another backend is refused before
   anything starts. Contents are never printed. Recipes without the keys build as
   before. See "Pass files between builds" in `scripts/image_build/README.md`.
+- A build VM on GCP, and a Linux one on AWS, ends by itself and is deleted, even
+  if its builder was killed. `IMAGE_BUILD_MAX_RUN_MINUTES` (environment, default
+  315) says after how long; a value that leaves too little time for the build and
+  its save is refused. A Windows build on AWS has no such limit and says so. See
+  "How long a build VM can live" in `scripts/image_build/README.md`, also for what
+  still needs `--reap`.
 
 ### Changed
 

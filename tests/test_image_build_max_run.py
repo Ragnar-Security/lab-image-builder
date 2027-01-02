@@ -221,8 +221,8 @@ def test_limit_counts_on_after_a_reboot(tmp_path):
 
 
 def test_arming_again_keeps_the_first_deadline(tmp_path):
-    # The seal removed the timer and ran `cloud-init clean`. The reboot of
-    # create-image then runs the launch data a second time.
+    # The seal removed the timer and ran `cloud-init clean`. If somebody starts the
+    # stopped VM of a killed builder, it runs the launch data a second time.
     guest = _Guest(tmp_path)
     guest.launch_data()
     guest.wait(DEFAULT_MINUTES - 15)
@@ -323,12 +323,14 @@ def _expire(state: Path) -> None:
     state.write_text(json.dumps(world))
 
 
-@pytest.mark.parametrize("after", ["ec2 run-instances", "ec2 create-image"],
-                         ids=["before-the-timer", "during-the-save"])
-def test_reap_deletes_an_aws_vm_without_a_timer(tmp_path, after):
+@pytest.mark.parametrize("after, left", [("ec2 run-instances", "running"),
+                                         ("ec2 stop-instances --region", "stopping"),
+                                         ("ec2 create-image", "stopped")],
+                         ids=["before-the-timer", "during-the-stop", "during-the-save"])
+def test_reap_deletes_an_aws_vm_without_a_timer(tmp_path, after, left):
     env = _killed_build(tmp_path, "aws", after)
     state = Path(env["FAKE_AWS_STATE"])
-    assert json.loads(state.read_text())["instances"][INSTANCE]["state"] == "running"
+    assert json.loads(state.read_text())["instances"][INSTANCE]["state"] == left
     # Not before its expiry: until then, a build may still be using it.
     result = _build(env, "--reap", "aws")
     assert result.returncode == 0 and "nothing to reap" in result.stderr, result.stderr

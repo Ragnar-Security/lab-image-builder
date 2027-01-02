@@ -141,7 +141,9 @@ account may not make that read for example, prints `WARNING: could not check
 ...` and the build goes on. Two cases always end that way: a custom GCP machine
 type, and a disk smaller than what a public AMI maps, whose owner lets nobody
 read its snapshot (EC2 most likely refuses that disk). On Proxmox there is no
-check of free space: thin storage does not say what a build will need.
+check of free space: thin storage does not say what a build will need. On AWS,
+`--check` does not tell whether the builder may stop its VM for the save: a build
+asks that as soon as the VM runs, and ends there if the answer is no.
 
 ### Diagnose a build that fails
 
@@ -318,15 +320,18 @@ not need it.
 
 The Proxmox backend needs `python3` on the machine running the build. The AWS
 backend needs the AWS CLI v2 on `PATH`, the GCP backend `gcloud`, and the
-Azure backend `az`, logged in (none is checked in a dry run).
+Azure backend `az`, logged in (none is checked in a dry run). On AWS, the identity
+that builds must be allowed `ec2:StopInstances` on the build VM, besides starting
+and terminating it and making the image: the VM is stopped for the save.
 
 `IMAGE_BUILD_TTL_MINUTES` (environment, default 240) sets how long a build's
 resources live before `--reap` may remove them, and
 `IMAGE_BUILD_MAX_RUN_MINUTES` (environment, default 315) after how long a build
 VM on AWS (Linux) or GCP ends by itself: see "How long a build VM can live".
 `IMAGE_BUILD_SSH_WAIT_SECONDS` (environment, default 900) bounds each wait for
-the build VM: for SSH after it starts and after each setup pass, for a new
-boot after a reboot, and for the payload upload's retries.
+the build VM: for SSH after it starts and after each setup pass, for a Linux VM
+on AWS to arm the timer that ends it, for a new boot after a reboot, and for the
+payload upload's retries.
 `IMAGE_BUILD_BACKENDS_DIR` (environment) changes where `<backend>.sh` is read
 from.
 `IMAGE_BUILD_CHILD_STOP_SECONDS` (environment, default 20) and
@@ -758,17 +763,14 @@ SYSTEM:
   guest. The value is held in a `SecureString` and is never printed or stored.
 - It also deletes the cached DHCP lease values under
   `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\*`
-  (`DhcpIPAddress`, `Lease*`, `T1`, `T2` and the rest). On Proxmox, whose
-  save shuts the VM down without another boot, the image's clones then start
-  with `DHCPDISCOVER` and each takes its own address. Without this, a clone
-  (new MAC, same adapter) asks to renew the build VM's address; the DHCP
-  server there (dnsmasq, not authoritative) ignores that, Windows keeps the unexpired lease,
-  and every clone on one VLAN shares one address. The AWS save reboots the
-  instance after the seal, which caches a lease again, so AWS images carry
-  one; EC2's DHCP gives each instance its own address regardless. The
-  address in use is untouched, so the seal's SSH session survives
-  (`ipconfig /release` would cut it). The seal exits 1 if a lease is still
-  cached.
+  (`DhcpIPAddress`, `Lease*`, `T1`, `T2` and the rest). No save boots the VM
+  again, so the image's clones then start with `DHCPDISCOVER` and each takes its
+  own address. Without this, a clone (new MAC, same adapter) asks to renew the
+  build VM's address; the DHCP server on Proxmox (dnsmasq, not authoritative)
+  ignores that, Windows keeps the unexpired lease, and every clone on one VLAN
+  shares one address. The address in use is untouched, so the seal's SSH session
+  survives (`ipconfig /release` would cut it). The seal exits 1 if a lease is
+  still cached.
 - **Sysprep is not run.** Whether and how to run it is to be decided per cloud
   during the first Windows build. On Azure the image is therefore published
   as a *specialized* gallery image (see "Azure").
@@ -803,7 +805,7 @@ and GCP the fourth, AWS the fifth:
 | `BACKEND_RECIPE_KEYS` | Space-separated recipe keys (each one of the core's optional keys) this backend requires. A build whose recipe lacks one stops with exit 2. Azure sets `AZURE_VM_SIZE`. |
 | `backend_reboot` | Reboot the build VM when a setup pass exits 100, instead of the core's in-guest reboot command. The core then waits for a new boot ID over SSH as always. |
 | `backend_check_recipe <base_id>` | Look for what would fail this build later. Read-only, through `query`. Print every problem and return non-zero if there is one; for a read that got no answer, warn and go on. `check_read` does both for a read whose error says whether the thing exists, `check_warning` prints the warning. |
-| `BACKEND_SAVE_MINUTES` | How long `backend_save` waits at most. Set only by a backend whose build VM ends by itself after `MAX_RUN_MINUTES`, which the core then sets. |
+| `BACKEND_SAVE_MINUTES` | How much of the VM's time limit is kept for `backend_save`. Set only by a backend whose build VM ends by itself after `MAX_RUN_MINUTES`, which the core then sets. |
 | `backend_check_max_run` | Called once SSH answers, before anything is uploaded. Stops the build if the VM should end by itself and would not. |
 
 Four more make a proof possible. A backend without the first three refuses a
@@ -1388,9 +1390,11 @@ AMI's own setting. The
 builder never looks for volumes to delete. The key goes in as
 user data: on Linux, cloud-init creates `builder` with passwordless sudo and the
 key; on Windows, EC2Launch runs a script that installs OpenSSH Server, writes
-`administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. The image is
-made with `create-image`, which reboots the instance, and is waited on until it
-is `available`.
+`administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. After the
+seal the instance is stopped. The image is made with `create-image --no-reboot`
+from the stopped instance, which does not boot again, and is waited on until it is
+`available`. The builder's AWS identity needs `ec2:StopInstances` for this; a build
+asks AWS about it right after the launch, before any setup.
 
 **A Linux build VM ends by itself** `IMAGE_BUILD_MAX_RUN_MINUTES` after its start
 (see "How long a build VM can live"). A timer in the VM, `image-build-max-run`,
@@ -1402,11 +1406,11 @@ boot the timer asks the metadata service for the time, and then counts the uptim
 A setup that blocks the metadata service and then reboots leaves the timer without
 effect from that reboot on.
 
-The seal removes the timer, and fails if any of it is left, so no image has it. The
-reboot of `create-image` runs the launch data again, which arms the timer in the
-build VM, not in the image, with the same deadline. In a VM made from an image
-that was made by hand, of a build VM that was kept, the timer does nothing: it
-belongs to the instance it was armed on.
+The seal removes the timer, and fails if any of it is left. The VM does not boot
+again before its disk is copied, which would run the launch data once more and put
+the timer back, so no image has it. In a VM made from an image that was made by
+hand, of a build VM that was kept, the timer does nothing: it belongs to the
+instance it was armed on.
 
 **A Windows build VM has no such timer.** The build and `--check` say so. If its
 builder is killed, it runs until `--reap aws`.
@@ -1691,9 +1695,9 @@ are there for a VM whose builder could not, or that was kept with
 | `IMAGE_BUILD_MAX_RUN_MINUTES` | 315 | The VM ends by itself and is deleted with its disks, whether or not there is a builder. Only on AWS (Linux) and GCP; elsewhere the setting has no effect. |
 
 `IMAGE_BUILD_TTL_MINUTES` is also the time a build has for everything before its
-save. The default of `IMAGE_BUILD_MAX_RUN_MINUTES` is that time, plus the 60
-minutes a save is waited for at most, plus the 15 minutes that the destroy of the
-VM may take (`IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`), so it grows with both
+save. The default of `IMAGE_BUILD_MAX_RUN_MINUTES` is that time, plus 60 minutes
+for the save, plus the 15 minutes that the destroy of the VM may take
+(`IMAGE_BUILD_DESTROY_TIMEOUT_SECONDS`), so it grows with both
 settings. A build and `--check` refuse a value below the first two together
 (exit 2), because the VM could then end before its image is saved. A build that is
 still running at the limit loses its VM and fails: for one that takes longer than
@@ -1705,7 +1709,7 @@ was killed or lost its machine:
 
 - **AWS, Linux:** the builder was killed before the timer was armed, and the VM's
   first boot never got to arm it; or the builder was killed after the seal removed
-  the timer and before `create-image` restarted the VM.
+  the timer. Once the save has stopped the VM, only its disk costs money.
 - **AWS, Windows:** the builder was killed at any time.
 - **GCP:** the builder was killed between the stop of the VM and its delete. A
   stopped VM has no run limit any more, and its disk still costs money.

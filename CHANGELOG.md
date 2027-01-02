@@ -172,6 +172,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- AWS: a build stops its VM before it makes the image, so that the VM cannot boot
+  again and change the sealed disk. The builder's AWS identity now needs
+  `ec2:StopInstances`; without it, a build ends right after the launch.
 - `--reap proxmox` also covers the replica node, where the proof of a replica
   runs. If a backend can list only some of its leftovers (one node does not
   answer), `--reap` now destroys those and exits 1; before, it destroyed none.

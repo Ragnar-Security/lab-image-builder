@@ -30,7 +30,9 @@
 BACKEND_CONFIG_PREFIX=AWS_
 
 # One `aws ec2 wait image-available` gives up after 10 minutes (40 x 15 s);
-# a Windows AMI can take longer, so it is re-run while the AMI is pending.
+# a Windows AMI can take longer, so it is re-run while the AMI is pending. The stop
+# before it, up to 10 minutes more, needs no room in the VM's time limit: by then
+# the seal has removed the timer.
 _AWS_IMAGE_WAIT_ROUNDS=6
 BACKEND_SAVE_MINUTES=$((_AWS_IMAGE_WAIT_ROUNDS * 10))
 
@@ -260,6 +262,24 @@ backend_check_recipe() {
   return "$bad"
 }
 
+# Run a command with its errors on stdout.
+_aws_with_errors() { "$@" 2>&1; }
+
+# Whether the save may stop instance $1, asked now and not after an hour of setup.
+# AWS answers such a question with an error in any case: DryRunOperation is a yes.
+_aws_check_stop() {
+  local answer="" ask=(aws ec2 stop-instances --dry-run --region "$AWS_BUILD_REGION" --instance-ids "$1" --output json)
+  if [ "$DRY_RUN" = 1 ]; then
+    mutate "${ask[@]}"
+    return 0
+  fi
+  capture answer _aws_with_errors "${ask[@]}" || true
+  if [[ "$answer" != *"(DryRunOperation)"* ]]; then
+    printf '%s\n' "$answer" >&2
+    die "aws: the save could not stop the build VM $1 (see above), so the build ends here. The builder's AWS identity needs ec2:StopInstances"
+  fi
+}
+
 backend_start() {
   local base="$2" pubkey_file="$3" pubkey root volumes device size delete mappings specs user_data iid host
   local key_re='^ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._:-]+)?$'
@@ -320,6 +340,7 @@ backend_start() {
 
   mutate aws ec2 wait instance-running --region "$AWS_BUILD_REGION" --instance-ids "$iid" \
     --output json >&2
+  _aws_check_stop "$iid"
   capture host query 192.0.2.10 aws ec2 describe-instances --region "$AWS_BUILD_REGION" \
     --instance-ids "$iid" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text
   [[ "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
@@ -334,26 +355,32 @@ backend_start() {
 }
 
 # cloud-init arms the timer that ends the VM late in its first boot, so SSH can
-# answer before that.
+# answer long before that.
 backend_check_max_run() {
-  local deadline=$((SECONDS + 90))
+  local deadline=$((SECONDS + SSH_WAIT_SECONDS)) check="sudo /usr/local/sbin/image-build-max-run check"
   if [ "$OS_FAMILY" != linux ]; then
     return 0
   fi
-  if [ "$SSH_WAIT_SECONDS" -lt 90 ]; then
-    deadline=$((SECONDS + SSH_WAIT_SECONDS))
+  if [ "$DRY_RUN" = 1 ]; then
+    rssh "$check"
+  else
+    log "aws: waiting up to ${SSH_WAIT_SECONDS}s for the build VM to arm its automatic shutdown"
+    while ! rssh "$check" >/dev/null 2>&1; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        die "aws: the build VM's automatic shutdown is not armed after ${SSH_WAIT_SECONDS}s, so nothing would end the VM if this builder were killed; the build stops here"
+      fi
+      run_bg sleep "$SSH_POLL_SECONDS"
+    done
   fi
-  while ! rssh "sudo /usr/local/sbin/image-build-max-run check" >/dev/null 2>&1; do
-    if [ "$SECONDS" -ge "$deadline" ]; then
-      die "aws: the build VM's automatic shutdown is not armed, so nothing would end the VM if this builder were killed; the build stops here"
-    fi
-    run_bg sleep "$SSH_POLL_SECONDS"
-  done
   log "aws: the build VM ends by itself at the latest $MAX_RUN_MINUTES minutes after its start (IMAGE_BUILD_MAX_RUN_MINUTES)"
 }
 
-# create-image reboots the instance (the default) so the file systems are
-# consistent, then the AMI is waited on until available.
+# The instance is stopped first, and stays so: a boot after the seal would run the
+# launch data again, which puts the timer and the build key back. --no-reboot keeps
+# create-image from starting it; on a stopped instance the disks are consistent
+# without a reboot. A stop through the API does not terminate the instance, whatever
+# its shutdown behavior.
+# Then the AMI is waited on until available.
 backend_save() {
   local name="$1" specs ami state round=1 mappings=()
   if [ -n "$_AWS_IMAGE_MAPPINGS" ]; then
@@ -361,8 +388,12 @@ backend_save() {
   fi
   specs="$(_aws_tag_specs "image snapshot" \
     image-build-recipe "$IMAGE_BUILD_RECIPE" image-build-commit "$IMAGE_BUILD_COMMIT")"
+  mutate aws ec2 stop-instances --region "$AWS_BUILD_REGION" --instance-ids "$BUILD_VM_ID" \
+    --query 'StoppingInstances[0].CurrentState.Name' --output text >&2
+  mutate aws ec2 wait instance-stopped --region "$AWS_BUILD_REGION" --instance-ids "$BUILD_VM_ID" \
+    --output json >&2
   ami="$(mutate aws ec2 create-image --region "$AWS_BUILD_REGION" \
-    --instance-id "$BUILD_VM_ID" --name "$name" --tag-specifications "$specs" \
+    --instance-id "$BUILD_VM_ID" --no-reboot --name "$name" --tag-specifications "$specs" \
     ${mappings[@]+"${mappings[@]}"} --query ImageId --output text)"
   if [ "$DRY_RUN" = 1 ]; then
     ami=ami-dryrunimage

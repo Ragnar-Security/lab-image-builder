@@ -231,9 +231,13 @@ elif op == ["describe-instances"] and "--filters" in opts:
             print("%s\t%s" % (iid, text(inst["tags"].get("image-build-expires"))))
         else:
             print(iid)
+elif op == ["stop-instances"] and "--dry-run" in opts:
+    instance(one("--instance-ids"))
+    fail("An error occurred (DryRunOperation) when calling the StopInstances operation: "
+         "Request would have succeeded, but DryRun flag is set.", 254)
 elif op == ["stop-instances"]:
     inst = instance(one("--instance-ids"))
-    inst["state"] = "stopped"
+    inst["state"] = "stopping"
     save()
     if query != "StoppingInstances[0].CurrentState.Name":
         fail("unknown stop-instances query %r" % query)
@@ -254,8 +258,14 @@ elif op == ["terminate-instances"]:
     if query != "TerminatingInstances[0].CurrentState.Name":
         fail("unknown terminate-instances query %r" % query)
     print("shutting-down")
-elif op in (["wait", "instance-running"], ["wait", "instance-stopped"], ["wait", "instance-terminated"]):
+elif op == ["wait", "instance-running"] or op == ["wait", "instance-terminated"]:
     instance(one("--instance-ids"))
+elif op == ["wait", "instance-stopped"]:
+    inst = instance(one("--instance-ids"))
+    if inst["state"] != "stopping" or os.environ.get("FAKE_AWS_STOP_HANGS"):
+        fail("Waiter InstanceStopped failed: Max attempts exceeded", 255)
+    inst["state"] = "stopped"
+    save()
 elif op == ["wait", "image-available"]:
     ami = one("--image-ids")
     if ami not in world["images"]:
@@ -457,6 +467,7 @@ def test_aws_order_save_and_templates(tmp_path):
         "describe-images",                 # its EBS volumes
         "run-instances",
         "wait instance-running",
+        "stop-instances",                  # only asks whether it may
         "describe-instances",              # public IP
         "stop-instances",
         "wait instance-stopped",
@@ -469,9 +480,10 @@ def test_aws_order_save_and_templates(tmp_path):
     calls = _calls(tmp_path)
     # Setup, verify and seal happen between start and save.
     assert calls.index("aws ec2 wait instance-running") < calls.index("seal_linux.sh") \
-        < calls.index("aws ec2 stop-instances")
+        < calls.index("aws ec2 stop-instances --region")
     image = _only(tmp_path, "create-image")["opts"]
     assert image["--instance-id"] == [INSTANCE]
+    assert image["--no-reboot"] == []
     assert "--block-device-mappings" not in image  # The base maps only its root.
     name = image["--name"][0]
     assert re.fullmatch(r"example-lab-linux-abc1234-\d{12}", name)
@@ -501,13 +513,27 @@ def test_aws_image_is_made_of_a_stopped_vm(tmp_path, os_family):
     world = json.loads(Path(env["FAKE_AWS_STATE"]).read_text())
     assert world["images"][NEW_AMI]["made_of"] == "stopped"
 
-    # One that cannot be stopped is not saved.
-    env, recipe = _aws_env(tmp_path / "denied", os_family)
+    # One that does not stop in time is not saved.
+    env, recipe = _aws_env(tmp_path / "hangs", os_family)
+    env["FAKE_AWS_STOP_HANGS"] = "1"
+    result = _build(env, recipe, "aws")
+    assert result.returncode == 1, result.stderr
+    assert "failed during save image" in result.stderr.lower(), result.stderr
+    assert _ops(tmp_path / "hangs")[-5:] == ["stop-instances", "wait instance-stopped", "describe-instances",
+                                             "terminate-instances", "wait instance-terminated"]
+    world = json.loads(Path(env["FAKE_AWS_STATE"]).read_text())
+    assert world["images"] == {}
+    assert world["instances"][INSTANCE]["state"] == "terminated"
+
+
+def test_aws_build_that_may_not_stop_its_vm_ends_before_setup(tmp_path):
+    env, recipe = _aws_env(tmp_path)
     env["FAKE_AWS_DENY"] = "stop-instances"
     result = _build(env, recipe, "aws")
     assert result.returncode == 1, result.stderr
+    assert "(UnauthorizedOperation)" in result.stderr and "needs ec2:StopInstances" in result.stderr, result.stderr
+    assert not any(line.startswith("ssh ") for line in _calls(tmp_path).splitlines())
     world = json.loads(Path(env["FAKE_AWS_STATE"]).read_text())
-    assert world["images"] == {}
     assert world["instances"][INSTANCE]["state"] == "terminated"
 
 
@@ -732,6 +758,7 @@ def test_aws_dry_run_calls_nothing(tmp_path):
     for printed in ("DRY-RUN: aws ec2 describe-images --region eu-north-1 --owners self",
                     "DRY-RUN: aws ec2 run-instances --region eu-north-1",
                     "DRY-RUN: aws ec2 wait instance-running",
+                    "DRY-RUN: aws ec2 stop-instances --dry-run --region eu-north-1",
                     "DRY-RUN: aws ec2 stop-instances --region eu-north-1",
                     "DRY-RUN: aws ec2 wait instance-stopped",
                     "DRY-RUN: aws ec2 create-image --region eu-north-1",
@@ -1003,6 +1030,8 @@ class _Ec2Stub:
 
     def _StopInstances(self, p):
         (iid,) = self._list(p, "InstanceId")
+        if p.get("DryRun") == "true":
+            return 412, _error("DryRunOperation", "Request would have succeeded, but DryRun flag is set.")
         self.instances[iid]["state"] = "stopped"
         return 200, _resp("StopInstances", f"<instancesSet><item><instanceId>{iid}</instanceId>"
                           "<currentState><code>64</code><name>stopping</name></currentState>"
@@ -1132,6 +1161,7 @@ def test_real_cli_linux_build(tmp_path, ec2_stub):
     (image,) = _actions(ec2_stub, "CreateImage")
     iid = next(iter(ec2_stub.instances))
     assert image["InstanceId"] == iid
+    assert image["NoReboot"] == "true"
     # The AMI's data volume outlives its instances, as the base's did.
     assert image["BlockDeviceMapping.1.DeviceName"] == "/dev/sdf"
     assert image["BlockDeviceMapping.1.Ebs.DeleteOnTermination"] == "false"

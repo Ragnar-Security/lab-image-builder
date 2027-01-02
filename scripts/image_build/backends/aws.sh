@@ -262,6 +262,24 @@ backend_check_recipe() {
   return "$bad"
 }
 
+# Run a command with its errors on stdout.
+_aws_with_errors() { "$@" 2>&1; }
+
+# Whether the save may stop instance $1, asked now and not after an hour of setup.
+# AWS answers such a question with an error in any case: DryRunOperation is a yes.
+_aws_check_stop() {
+  local answer="" ask=(aws ec2 stop-instances --dry-run --region "$AWS_BUILD_REGION" --instance-ids "$1" --output json)
+  if [ "$DRY_RUN" = 1 ]; then
+    mutate "${ask[@]}"
+    return 0
+  fi
+  capture answer _aws_with_errors "${ask[@]}" || true
+  if [[ "$answer" != *"(DryRunOperation)"* ]]; then
+    printf '%s\n' "$answer" >&2
+    die "aws: the save could not stop the build VM $1 (see above), so the build ends here. The builder's AWS identity needs ec2:StopInstances"
+  fi
+}
+
 backend_start() {
   local base="$2" pubkey_file="$3" pubkey root volumes device size delete mappings specs user_data iid host
   local key_re='^ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._:-]+)?$'
@@ -322,6 +340,7 @@ backend_start() {
 
   mutate aws ec2 wait instance-running --region "$AWS_BUILD_REGION" --instance-ids "$iid" \
     --output json >&2
+  _aws_check_stop "$iid"
   capture host query 192.0.2.10 aws ec2 describe-instances --region "$AWS_BUILD_REGION" \
     --instance-ids "$iid" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text
   [[ "$host" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
@@ -357,10 +376,10 @@ backend_check_max_run() {
 }
 
 # The instance is stopped first, and stays so: a boot after the seal would run the
-# launch data again, which puts the timer and the build key back. create-image
-# would otherwise restart a running instance, and AWS does not promise that the
-# snapshots are taken before that boot. A stop through the API does not terminate
-# the instance, whatever its shutdown behavior.
+# launch data again, which puts the timer and the build key back. --no-reboot keeps
+# create-image from starting it; on a stopped instance the disks are consistent
+# without a reboot. A stop through the API does not terminate the instance, whatever
+# its shutdown behavior.
 # Then the AMI is waited on until available.
 backend_save() {
   local name="$1" specs ami state round=1 mappings=()
@@ -374,7 +393,7 @@ backend_save() {
   mutate aws ec2 wait instance-stopped --region "$AWS_BUILD_REGION" --instance-ids "$BUILD_VM_ID" \
     --output json >&2
   ami="$(mutate aws ec2 create-image --region "$AWS_BUILD_REGION" \
-    --instance-id "$BUILD_VM_ID" --name "$name" --tag-specifications "$specs" \
+    --instance-id "$BUILD_VM_ID" --no-reboot --name "$name" --tag-specifications "$specs" \
     ${mappings[@]+"${mappings[@]}"} --query ImageId --output text)"
   if [ "$DRY_RUN" = 1 ]; then
     ami=ami-dryrunimage

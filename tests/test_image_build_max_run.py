@@ -323,8 +323,10 @@ def _expire(state: Path) -> None:
     state.write_text(json.dumps(world))
 
 
-@pytest.mark.parametrize("after, left", [("ec2 run-instances", "running"), ("ec2 create-image", "stopped")],
-                         ids=["before-the-timer", "during-the-save"])
+@pytest.mark.parametrize("after, left", [("ec2 run-instances", "running"),
+                                         ("ec2 stop-instances --region", "stopping"),
+                                         ("ec2 create-image", "stopped")],
+                         ids=["before-the-timer", "during-the-stop", "during-the-save"])
 def test_reap_deletes_an_aws_vm_without_a_timer(tmp_path, after, left):
     env = _killed_build(tmp_path, "aws", after)
     state = Path(env["FAKE_AWS_STATE"])

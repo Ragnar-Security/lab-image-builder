@@ -141,7 +141,9 @@ account may not make that read for example, prints `WARNING: could not check
 ...` and the build goes on. Two cases always end that way: a custom GCP machine
 type, and a disk smaller than what a public AMI maps, whose owner lets nobody
 read its snapshot (EC2 most likely refuses that disk). On Proxmox there is no
-check of free space: thin storage does not say what a build will need.
+check of free space: thin storage does not say what a build will need. On AWS,
+`--check` does not tell whether the builder may stop its VM for the save: a build
+asks that as soon as the VM runs, and ends there if the answer is no.
 
 ### Diagnose a build that fails
 
@@ -318,7 +320,9 @@ not need it.
 
 The Proxmox backend needs `python3` on the machine running the build. The AWS
 backend needs the AWS CLI v2 on `PATH`, the GCP backend `gcloud`, and the
-Azure backend `az`, logged in (none is checked in a dry run).
+Azure backend `az`, logged in (none is checked in a dry run). On AWS, the identity
+that builds must be allowed `ec2:StopInstances` on the build VM, besides starting
+and terminating it and making the image: the VM is stopped for the save.
 
 `IMAGE_BUILD_TTL_MINUTES` (environment, default 240) sets how long a build's
 resources live before `--reap` may remove them, and
@@ -1387,9 +1391,10 @@ builder never looks for volumes to delete. The key goes in as
 user data: on Linux, cloud-init creates `builder` with passwordless sudo and the
 key; on Windows, EC2Launch runs a script that installs OpenSSH Server, writes
 `administrators_authorized_keys`, starts `sshd` and opens `tcp/22`. After the
-seal the instance is stopped. The image is made with `create-image` from the
-stopped instance, which does not boot again, and is waited on until it is
-`available`. The builder's AWS identity needs `ec2:StopInstances` for this.
+seal the instance is stopped. The image is made with `create-image --no-reboot`
+from the stopped instance, which does not boot again, and is waited on until it is
+`available`. The builder's AWS identity needs `ec2:StopInstances` for this; a build
+asks AWS about it right after the launch, before any setup.
 
 **A Linux build VM ends by itself** `IMAGE_BUILD_MAX_RUN_MINUTES` after its start
 (see "How long a build VM can live"). A timer in the VM, `image-build-max-run`,

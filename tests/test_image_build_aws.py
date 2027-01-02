@@ -229,13 +229,20 @@ elif op == ["describe-instances"] and "--filters" in opts:
             print("%s\t%s" % (iid, text(inst["tags"].get("image-build-expires"))))
         else:
             print(iid)
+elif op == ["stop-instances"]:
+    inst = instance(one("--instance-ids"))
+    inst["state"] = "stopped"
+    save()
+    if query != "StoppingInstances[0].CurrentState.Name":
+        fail("unknown stop-instances query %r" % query)
+    print("stopping")
 elif op == ["create-image"]:
-    instance(one("--instance-id"))
+    source = instance(one("--instance-id"))
     if query != "ImageId":
         fail("unknown create-image query %r" % query)
     ami = os.environ.get("FAKE_AWS_NEW_AMI", "@NEW_AMI@")
     world["images"][ami] = {"state": os.environ.get("FAKE_AWS_IMAGE_STATE", "available"),
-                            "name": one("--name")}
+                            "name": one("--name"), "made_of": source["state"]}
     save()
     print(ami)
 elif op == ["terminate-instances"]:
@@ -245,7 +252,7 @@ elif op == ["terminate-instances"]:
     if query != "TerminatingInstances[0].CurrentState.Name":
         fail("unknown terminate-instances query %r" % query)
     print("shutting-down")
-elif op == ["wait", "instance-running"] or op == ["wait", "instance-terminated"]:
+elif op in (["wait", "instance-running"], ["wait", "instance-stopped"], ["wait", "instance-terminated"]):
     instance(one("--instance-ids"))
 elif op == ["wait", "image-available"]:
     ami = one("--image-ids")
@@ -449,6 +456,8 @@ def test_aws_order_save_and_templates(tmp_path):
         "run-instances",
         "wait instance-running",
         "describe-instances",              # public IP
+        "stop-instances",
+        "wait instance-stopped",
         "create-image",
         "wait image-available",
         "describe-instances",              # tag re-check
@@ -458,7 +467,7 @@ def test_aws_order_save_and_templates(tmp_path):
     calls = _calls(tmp_path)
     # Setup, verify and seal happen between start and save.
     assert calls.index("aws ec2 wait instance-running") < calls.index("seal_linux.sh") \
-        < calls.index("aws ec2 create-image")
+        < calls.index("aws ec2 stop-instances")
     image = _only(tmp_path, "create-image")["opts"]
     assert image["--instance-id"] == [INSTANCE]
     assert "--block-device-mappings" not in image  # The base maps only its root.
@@ -478,6 +487,26 @@ def test_aws_order_save_and_templates(tmp_path):
     log = _build_log(tmp_path).read_text().splitlines()[1].split("\t")
     assert log[1:5] == ["aws", NEW_AMI, name, BASE_AMI]
     assert KEY_MATERIAL not in calls
+
+
+@pytest.mark.parametrize("os_family", ["linux", "windows"])
+def test_aws_image_is_made_of_a_stopped_vm(tmp_path, os_family):
+    # After the seal the VM must not boot again before its disk is copied: its
+    # launch data would run again, and put the timer and the build key back.
+    env, recipe = _aws_env(tmp_path / "ok", os_family)
+    result = _build(env, recipe, "aws")
+    assert result.returncode == 0, result.stderr
+    world = json.loads(Path(env["FAKE_AWS_STATE"]).read_text())
+    assert world["images"][NEW_AMI]["made_of"] == "stopped"
+
+    # One that cannot be stopped is not saved.
+    env, recipe = _aws_env(tmp_path / "denied", os_family)
+    env["FAKE_AWS_DENY"] = "stop-instances"
+    result = _build(env, recipe, "aws")
+    assert result.returncode == 1, result.stderr
+    world = json.loads(Path(env["FAKE_AWS_STATE"]).read_text())
+    assert world["images"] == {}
+    assert world["instances"][INSTANCE]["state"] == "terminated"
 
 
 def test_aws_linux_user_data_creates_builder(tmp_path):
@@ -687,6 +716,8 @@ def test_aws_dry_run_calls_nothing(tmp_path):
     for printed in ("DRY-RUN: aws ec2 describe-images --region eu-north-1 --owners self",
                     "DRY-RUN: aws ec2 run-instances --region eu-north-1",
                     "DRY-RUN: aws ec2 wait instance-running",
+                    "DRY-RUN: aws ec2 stop-instances --region eu-north-1",
+                    "DRY-RUN: aws ec2 wait instance-stopped",
                     "DRY-RUN: aws ec2 create-image --region eu-north-1",
                     "DRY-RUN: aws ec2 wait image-available",
                     "DRY-RUN: aws ec2 terminate-instances --region eu-north-1",
@@ -946,9 +977,17 @@ class _Ec2Stub:
                          f"<instancesSet>{self._instance_xml(iid)}</instancesSet></item>")
         return 200, _resp("DescribeInstances", "<reservationSet>" + "".join(items) + "</reservationSet>")
 
+    def _StopInstances(self, p):
+        (iid,) = self._list(p, "InstanceId")
+        self.instances[iid]["state"] = "stopped"
+        return 200, _resp("StopInstances", f"<instancesSet><item><instanceId>{iid}</instanceId>"
+                          "<currentState><code>64</code><name>stopping</name></currentState>"
+                          "<previousState><code>16</code><name>running</name></previousState></item></instancesSet>")
+
     def _CreateImage(self, p):
         ami = f"ami-00000000000000b{len(self.images):02x}"
         self.images[ami] = {"name": p["Name"], "state": "available",
+                            "made_of": self.instances[p["InstanceId"]]["state"],
                             "created": "2026-11-08T00:00:00.000Z", "owner": "self"}
         return 200, _resp("CreateImage", f"<imageId>{ami}</imageId>")
 
@@ -1079,6 +1118,7 @@ def test_real_cli_linux_build(tmp_path, ec2_stub):
     assert image["TagSpecification.1.Tag.1.Value"] == "labs/demo/recipe.env"
     assert image["TagSpecification.1.Tag.2.Value"] == "abc1234"
     new_ami = [a for a in ec2_stub.images if a.startswith("ami-00000000000000b")]
+    assert ec2_stub.images[new_ami[0]]["made_of"] == "stopped"
     assert result.stdout.rstrip("\n").splitlines()[-1] == (
         f'aws: {{image_id: "{new_ami[0]}", instance_type: "t3.small", disk_gb: 20}}')
     assert ec2_stub.instances[iid]["state"] == "terminated"

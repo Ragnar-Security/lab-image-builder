@@ -212,8 +212,8 @@ if [ "$lab_values" = lab-values ]; then
 fi
 
 # 9. The timer that ends an AWS build VM, which no VM made from the image may
-#    have. Late, so that it covers the seal. From here until the VM has restarted
-#    for the save, only the builder or a reap deletes the VM.
+#    have. Late, so that it covers the seal. From here on, only the builder or a
+#    reap deletes the VM.
 max_run=image-build-max-run
 if [ -e "$R/etc/systemd/system/$max_run.timer" ]; then
   systemctl disable --now "$max_run.timer"

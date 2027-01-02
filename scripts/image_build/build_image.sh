@@ -113,9 +113,9 @@
 #   IMAGE_BUILD_TTL_MINUTES   expiry tagged on build resources (default 240).
 #   IMAGE_BUILD_MAX_RUN_MINUTES  how long a build VM on AWS (Linux) or GCP may run
 #                             before it ends by itself, even if the builder is
-#                             gone. At least IMAGE_BUILD_TTL_MINUTES plus the
-#                             longest wait for the save, 60 minutes; the default
-#                             adds the time a destroy may take (315 in all).
+#                             gone. At least IMAGE_BUILD_TTL_MINUTES plus 60
+#                             minutes for the save; the default adds the time a
+#                             destroy may take (315 in all).
 #   IMAGE_BUILD_SSH_WAIT_SECONDS  how long to wait for SSH after start and
 #                             after each setup pass or reboot, and how long
 #                             the upload may retry exit 255 (default 900).
@@ -166,9 +166,10 @@
 #   BACKEND_RECIPE_KEYS         space-separated recipe keys (from
 #                               RECIPE_OPTIONAL) this backend requires; a
 #                               build whose recipe lacks one stops with exit 2.
-#   BACKEND_SAVE_MINUTES        how long backend_save waits at most. Set only by a
-#                               backend whose build VM ends by itself after
-#                               MAX_RUN_MINUTES, which the core then sets.
+#   BACKEND_SAVE_MINUTES        how much of the VM's time limit is kept for
+#                               backend_save. Set only by a backend whose build VM
+#                               ends by itself after MAX_RUN_MINUTES, which the
+#                               core then sets.
 #   backend_check_max_run       called once SSH answers, before anything is
 #                               uploaded: stops the build if the VM would not end
 #                               by itself and the backend expects it to.

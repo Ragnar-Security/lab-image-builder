@@ -30,7 +30,9 @@
 BACKEND_CONFIG_PREFIX=AWS_
 
 # One `aws ec2 wait image-available` gives up after 10 minutes (40 x 15 s);
-# a Windows AMI can take longer, so it is re-run while the AMI is pending.
+# a Windows AMI can take longer, so it is re-run while the AMI is pending. The stop
+# before it, up to 10 minutes more, needs no room in the VM's time limit: by then
+# the seal has removed the timer.
 _AWS_IMAGE_WAIT_ROUNDS=6
 BACKEND_SAVE_MINUTES=$((_AWS_IMAGE_WAIT_ROUNDS * 10))
 
@@ -352,8 +354,12 @@ backend_check_max_run() {
   log "aws: the build VM ends by itself at the latest $MAX_RUN_MINUTES minutes after its start (IMAGE_BUILD_MAX_RUN_MINUTES)"
 }
 
-# create-image reboots the instance (the default) so the file systems are
-# consistent, then the AMI is waited on until available.
+# The instance is stopped first, and stays so: a boot after the seal would run the
+# launch data again, which puts the timer and the build key back. create-image
+# would otherwise restart a running instance, and AWS does not promise that the
+# snapshots are taken before that boot. A stop through the API does not terminate
+# the instance, whatever its shutdown behavior.
+# Then the AMI is waited on until available.
 backend_save() {
   local name="$1" specs ami state round=1 mappings=()
   if [ -n "$_AWS_IMAGE_MAPPINGS" ]; then
@@ -361,6 +367,10 @@ backend_save() {
   fi
   specs="$(_aws_tag_specs "image snapshot" \
     image-build-recipe "$IMAGE_BUILD_RECIPE" image-build-commit "$IMAGE_BUILD_COMMIT")"
+  mutate aws ec2 stop-instances --region "$AWS_BUILD_REGION" --instance-ids "$BUILD_VM_ID" \
+    --query 'StoppingInstances[0].CurrentState.Name' --output text >&2
+  mutate aws ec2 wait instance-stopped --region "$AWS_BUILD_REGION" --instance-ids "$BUILD_VM_ID" \
+    --output json >&2
   ami="$(mutate aws ec2 create-image --region "$AWS_BUILD_REGION" \
     --instance-id "$BUILD_VM_ID" --name "$name" --tag-specifications "$specs" \
     ${mappings[@]+"${mappings[@]}"} --query ImageId --output text)"

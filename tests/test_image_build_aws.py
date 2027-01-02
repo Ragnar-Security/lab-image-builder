@@ -14,7 +14,9 @@ import base64
 import fnmatch
 import json
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -629,6 +631,20 @@ def test_aws_refuses_a_build_whose_shutdown_timer_is_not_armed(tmp_path):
     assert ops[-3:] == ["describe-instances", "terminate-instances", "wait instance-terminated"]
 
 
+@pytest.mark.parametrize("wait, armed_after, accepted", [(900, 300, True), (1800, 1200, True), (900, 1200, False)])
+def test_aws_slow_first_boot_gets_the_configured_wait_to_arm_the_timer(wait, armed_after, accepted):
+    # Only the clock is a fake: every poll's sleep moves it on.
+    script = (f"set -euo pipefail\nsource {shlex.quote(str(AWS_BACKENDS / 'aws.sh'))}\n"
+              f"OS_FAMILY=linux DRY_RUN=0 MAX_RUN_MINUTES=315 SSH_POLL_SECONDS=10 SSH_WAIT_SECONDS={wait}\n"
+              "log() { echo \"$*\" >&2; }\ndie() { echo \"$*\" >&2; exit 1; }\n"
+              f"rssh() {{ [ \"$SECONDS\" -ge {armed_after} ]; }}\n"
+              "run_bg() { [ \"$1\" = sleep ]; SECONDS=$((SECONDS + $2)); }\n"
+              "backend_check_max_run\n")
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) == accepted, result.stderr
+    assert ("automatic shutdown is not armed" in result.stderr) != accepted, result.stderr
+
+
 def test_aws_destroy_failure_after_start_still_terminates(tmp_path):
     # Verify fails: the trap destroys the instance and no image is made.
     env, recipe = _aws_env(tmp_path)
@@ -724,6 +740,14 @@ def test_aws_dry_run_calls_nothing(tmp_path):
                     "DRY-RUN: aws ec2 wait instance-terminated"):
         assert printed in result.stderr, printed
     assert result.stdout.rstrip("\n").splitlines()[-1].startswith("aws: {image_id: ")
+
+
+def test_aws_dry_run_shows_the_check_of_the_timer(tmp_path):
+    env, recipe = _aws_env(tmp_path)
+    result = _build(env, "--dry-run", recipe, "aws")
+    assert result.returncode == 0, result.stderr
+    assert re.search(r"^DRY-RUN: ssh .* sudo /usr/local/sbin/image-build-max-run check$", result.stderr, re.M), \
+        result.stderr
 
 
 def test_aws_check_config(tmp_path):

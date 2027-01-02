@@ -325,8 +325,9 @@ resources live before `--reap` may remove them, and
 `IMAGE_BUILD_MAX_RUN_MINUTES` (environment, default 315) after how long a build
 VM on AWS (Linux) or GCP ends by itself: see "How long a build VM can live".
 `IMAGE_BUILD_SSH_WAIT_SECONDS` (environment, default 900) bounds each wait for
-the build VM: for SSH after it starts and after each setup pass, for a new
-boot after a reboot, and for the payload upload's retries.
+the build VM: for SSH after it starts and after each setup pass, for a Linux VM
+on AWS to arm the timer that ends it, for a new boot after a reboot, and for the
+payload upload's retries.
 `IMAGE_BUILD_BACKENDS_DIR` (environment) changes where `<backend>.sh` is read
 from.
 `IMAGE_BUILD_CHILD_STOP_SECONDS` (environment, default 20) and

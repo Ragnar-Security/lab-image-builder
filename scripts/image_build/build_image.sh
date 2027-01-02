@@ -117,7 +117,8 @@
 #                             minutes for the save; the default adds the time a
 #                             destroy may take (315 in all).
 #   IMAGE_BUILD_SSH_WAIT_SECONDS  how long to wait for SSH after start and
-#                             after each setup pass or reboot, and how long
+#                             after each setup pass or reboot, for an AWS build
+#                             VM to arm the timer that ends it, and how long
 #                             the upload may retry exit 255 (default 900).
 #   IMAGE_BUILD_BACKENDS_DIR  where <backend>.sh lives (default: ./backends).
 #   IMAGE_BUILD_CHILD_STOP_SECONDS  after a signal or a failure, how long the

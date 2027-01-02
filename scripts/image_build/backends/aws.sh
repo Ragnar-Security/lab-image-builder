@@ -336,21 +336,23 @@ backend_start() {
 }
 
 # cloud-init arms the timer that ends the VM late in its first boot, so SSH can
-# answer before that.
+# answer long before that.
 backend_check_max_run() {
-  local deadline=$((SECONDS + 90))
+  local deadline=$((SECONDS + SSH_WAIT_SECONDS)) check="sudo /usr/local/sbin/image-build-max-run check"
   if [ "$OS_FAMILY" != linux ]; then
     return 0
   fi
-  if [ "$SSH_WAIT_SECONDS" -lt 90 ]; then
-    deadline=$((SECONDS + SSH_WAIT_SECONDS))
+  if [ "$DRY_RUN" = 1 ]; then
+    rssh "$check"
+  else
+    log "aws: waiting up to ${SSH_WAIT_SECONDS}s for the build VM to arm its automatic shutdown"
+    while ! rssh "$check" >/dev/null 2>&1; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        die "aws: the build VM's automatic shutdown is not armed after ${SSH_WAIT_SECONDS}s, so nothing would end the VM if this builder were killed; the build stops here"
+      fi
+      run_bg sleep "$SSH_POLL_SECONDS"
+    done
   fi
-  while ! rssh "sudo /usr/local/sbin/image-build-max-run check" >/dev/null 2>&1; do
-    if [ "$SECONDS" -ge "$deadline" ]; then
-      die "aws: the build VM's automatic shutdown is not armed, so nothing would end the VM if this builder were killed; the build stops here"
-    fi
-    run_bg sleep "$SSH_POLL_SECONDS"
-  done
   log "aws: the build VM ends by itself at the latest $MAX_RUN_MINUTES minutes after its start (IMAGE_BUILD_MAX_RUN_MINUTES)"
 }
 
